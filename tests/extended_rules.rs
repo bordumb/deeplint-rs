@@ -931,3 +931,39 @@ impl Table {
     assert_eq!(panics.len(), 1);
     assert_eq!(panics[0]["evidence"]["owner"], "fixture::Table::first");
 }
+
+#[test]
+fn inactive_cfg_mod_files_are_not_reported_as_unassigned_source() {
+    let dir = project(
+        "#[cfg(target_os = \"windows\")]\nmod win_only;\npub fn ok() {}\n",
+        "",
+    );
+    fs::write(dir.path().join("src/win_only.rs"), "pub fn win() {}\n").unwrap();
+    fs::write(dir.path().join("src/orphan.rs"), "pub fn orphan() {}\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--format",
+            "ndjson",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "src/lib.rs",
+            "src/win_only.rs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let out_orphan = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
+        .current_dir(dir.path())
+        .args(["check", "--format", "ndjson", "src/lib.rs", "src/orphan.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(out_orphan.status.code(), Some(2));
+    let recs: Vec<Value> = String::from_utf8(out_orphan.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(recs.iter().any(|r| r["code"] == "unassigned-source"));
+}

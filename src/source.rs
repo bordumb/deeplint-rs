@@ -16,6 +16,7 @@ use syn::visit::Visit;
 #[derive(Default)]
 pub struct Inventory {
     pub modules: Vec<Module>,
+    pub inactive_module_paths: BTreeSet<PathBuf>,
     pub symbols: BTreeSet<(String, String)>,
     pub imports: Vec<Import>,
     pub functions: Vec<Function>,
@@ -471,6 +472,9 @@ fn collect_target(
         &mut BTreeSet::new(),
     );
     inventory.modules.append(&mut local.modules);
+    inventory
+        .inactive_module_paths
+        .append(&mut local.inactive_module_paths);
     inventory.symbols.append(&mut local.symbols);
     inventory.imports.append(&mut local.imports);
     inventory.functions.append(&mut local.functions);
@@ -776,6 +780,7 @@ fn scan_items_scoped(
         let attrs = item_attrs(item);
         collect_item_cfg_facts(scope, item, attrs, inv);
         if !scope.is_test && facts::has_cfg_test(attrs) {
+            record_inactive_mod_file(scope, item, inv);
             facts::collect_test_hazards_items(
                 scope.root,
                 scope.path,
@@ -788,6 +793,7 @@ fn scan_items_scoped(
             continue;
         }
         if !active_source(scope, attrs, item.span(), "item", inv) {
+            record_inactive_mod_file(scope, item, inv);
             continue;
         }
         facts::collect_allow_attrs(&scope.fact_ctx(), attrs, &mut inv.allow_attrs);
@@ -803,6 +809,15 @@ fn scan_items_scoped(
             );
         }
         scan_active_item(scope, item, inv, stack);
+    }
+}
+
+fn record_inactive_mod_file(scope: &ScanScope<'_>, item: &syn::Item, inv: &mut Inventory) {
+    if let syn::Item::Mod(m) = item
+        && m.content.is_none()
+    {
+        let file = module_file(scope.path, scope.module_dir, m);
+        inv.inactive_module_paths.insert(file);
     }
 }
 

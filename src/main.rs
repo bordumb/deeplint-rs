@@ -337,12 +337,12 @@ fn validate_selected_sources(
     }
     for path in paths {
         let absolute = absolute_selection(cwd, path);
-        if absolute.extension().is_some_and(|ext| ext == "rs")
-            && !inventory
-                .modules
-                .iter()
-                .any(|module| module.path == absolute)
-        {
+        let owned = inventory
+            .modules
+            .iter()
+            .any(|module| module.path == absolute)
+            || inventory.inactive_module_paths.contains(&absolute);
+        if absolute.extension().is_some_and(|ext| ext == "rs") && !owned {
             diagnostics.push(Diagnostic::new(
                 "unassigned-source",
                 format!(
