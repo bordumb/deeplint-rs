@@ -967,3 +967,25 @@ fn inactive_cfg_mod_files_are_not_reported_as_unassigned_source() {
         .collect();
     assert!(recs.iter().any(|r| r["code"] == "unassigned-source"));
 }
+
+#[test]
+fn repetitive_macro_unavailable_diagnostics_are_grouped_per_file_and_macro() {
+    let fixture = project(
+        "macro_rules! gen { () => {}; }\ngen!();\ngen!();\ngen!();\n",
+        "",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 2);
+    let diags: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["type"] == "diagnostic" && r["code"] == "macro-unavailable")
+        .collect();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0]["line"], 2);
+    assert!(
+        diags[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gen! (3 occurrences)")
+    );
+}

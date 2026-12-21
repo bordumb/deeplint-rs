@@ -31,6 +31,7 @@ pub struct Inventory {
     pub ambient_statics: Vec<AmbientStaticFact>,
     pub test_hazards: Vec<TestHazardFact>,
     pub diagnostics: Vec<Diagnostic>,
+    pub macro_gaps: BTreeMap<(String, String), (Site, usize)>,
     pub cfg_wrapper_macros: BTreeMap<String, Vec<syn::Attribute>>,
     pub packages: Vec<Package>,
     pub package_names: BTreeMap<String, String>,
@@ -166,7 +167,25 @@ pub fn scan(
             &mut inventory,
         );
     }
+    flush_macro_gaps(&mut inventory);
     inventory
+}
+
+fn flush_macro_gaps(inventory: &mut Inventory) {
+    for ((_, name), (loc, count)) in std::mem::take(&mut inventory.macro_gaps) {
+        let detail = if count > 1 {
+            format!(" ({count} occurrences)")
+        } else {
+            String::new()
+        };
+        inventory.diagnostics.push(Diagnostic::at(
+            "macro-unavailable",
+            format!(
+                "module-level macro {name}!{detail} may define imports or declarations; source analysis is incomplete"
+            ),
+            loc,
+        ));
+    }
 }
 
 fn workspace_member_ids(metadata: &Value) -> BTreeSet<&str> {
@@ -491,6 +510,24 @@ fn collect_target(
     inventory.ambient_statics.append(&mut local.ambient_statics);
     inventory.test_hazards.append(&mut local.test_hazards);
     inventory.diagnostics.append(&mut local.diagnostics);
+    merge_macro_gaps(&mut inventory.macro_gaps, local.macro_gaps);
+}
+
+fn merge_macro_gaps(
+    target: &mut BTreeMap<(String, String), (Site, usize)>,
+    incoming: BTreeMap<(String, String), (Site, usize)>,
+) {
+    for (key, (loc, count)) in incoming {
+        target
+            .entry(key)
+            .and_modify(|(existing, total)| {
+                if (loc.line, loc.column) < (existing.line, existing.column) {
+                    *existing = loc.clone();
+                }
+                *total += count;
+            })
+            .or_insert((loc, count));
+    }
 }
 
 fn selected(root: &Path, path: &Path, selections: &[PathBuf]) -> bool {
@@ -1358,14 +1395,22 @@ fn scan_macro(
         return;
     }
     if scope.selected && !(item.ident.is_some() && item.mac.path.is_ident("macro_rules")) {
-        inv.diagnostics.push(Diagnostic::at(
-            "macro-unavailable",
-            format!(
-                "module-level macro {full_name}! may define imports or declarations; source analysis is incomplete"
-            ),
-            site(scope.root, scope.path, item.span()),
-        ));
+        record_macro_gap(scope, full_name, item.span(), inv);
     }
+}
+
+fn record_macro_gap(scope: &ScanScope<'_>, full_name: String, span: Span, inv: &mut Inventory) {
+    let loc = site(scope.root, scope.path, span);
+    let key = (loc.path.clone(), full_name);
+    inv.macro_gaps
+        .entry(key)
+        .and_modify(|(existing, total)| {
+            if (loc.line, loc.column) < (existing.line, existing.column) {
+                *existing = loc.clone();
+            }
+            *total += 1;
+        })
+        .or_insert((loc, 1));
 }
 
 fn scan_cfg_if_macro(
