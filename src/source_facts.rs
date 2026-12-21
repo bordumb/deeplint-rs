@@ -10,6 +10,19 @@ use syn::parse::Parser;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+#[derive(Clone, Copy)]
+pub(crate) struct FactContext<'a> {
+    pub root: &'a Path,
+    pub path: &'a Path,
+    pub package: &'a str,
+    pub module: &'a str,
+    pub target: &'a str,
+    pub is_library: bool,
+    pub is_test: bool,
+    pub selected: bool,
+    pub lines: &'a [&'a str],
+}
+
 pub(crate) fn site(root: &Path, path: &Path, span: Span) -> Site {
     let start = span.start();
     Site {
@@ -204,63 +217,47 @@ pub(crate) fn is_ffi_item(attrs: &[syn::Attribute], abi: Option<&syn::Abi>) -> b
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_public_item(
-    root: &Path,
-    path: &Path,
-    module: &str,
-    target: &str,
+    ctx: &FactContext<'_>,
     name: &str,
     kind: &'static str,
     span: Span,
-    is_library: bool,
-    is_test: bool,
     is_ffi: bool,
-    selected: bool,
     out: &mut Vec<PublicItemFact>,
 ) {
     out.push(PublicItemFact {
-        name: format!("{module}::{name}"),
-        module: module.to_string(),
-        target: target.to_string(),
+        name: format!("{}::{name}", ctx.module),
+        module: ctx.module.to_string(),
+        target: ctx.target.to_string(),
         kind,
-        site: site(root, path, span),
-        is_library,
-        is_test,
+        site: site(ctx.root, ctx.path, span),
+        is_library: ctx.is_library,
+        is_test: ctx.is_test,
         is_ffi,
-        selected,
+        selected: ctx.selected,
     });
 }
 
 pub(crate) fn collect_allow_attrs(
-    root: &Path,
-    path: &Path,
-    module: &str,
+    ctx: &FactContext<'_>,
     attrs: &[syn::Attribute],
-    is_test: bool,
-    selected: bool,
     out: &mut Vec<AllowAttrFact>,
 ) {
     for attr in attrs {
         if attr.path().is_ident("allow") {
             out.push(AllowAttrFact {
-                module: module.to_string(),
-                site: site(root, path, attr.span()),
-                is_test,
-                selected,
+                module: ctx.module.to_string(),
+                site: site(ctx.root, ctx.path, attr.span()),
+                is_test: ctx.is_test,
+                selected: ctx.selected,
             });
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_feature_cfgs(
-    root: &Path,
-    path: &Path,
-    package: &str,
-    module: &str,
+    ctx: &FactContext<'_>,
     attrs: &[syn::Attribute],
-    selected: bool,
     out: &mut Vec<FeatureCfgFact>,
 ) {
     for attr in attrs {
@@ -273,8 +270,16 @@ pub(crate) fn collect_feature_cfgs(
         let Ok(expr) = syn::parse2::<syn::Meta>(list.tokens.clone()) else {
             continue;
         };
-        let loc = site(root, path, attr.span());
-        walk_feature_cfg(&expr, false, package, module, &loc, selected, out);
+        let loc = site(ctx.root, ctx.path, attr.span());
+        walk_feature_cfg(
+            &expr,
+            false,
+            ctx.package,
+            ctx.module,
+            &loc,
+            ctx.selected,
+            out,
+        );
     }
 }
 
@@ -385,53 +390,33 @@ fn collect_all_positive_features(meta: &syn::Meta, out: &mut BTreeSet<String>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_unsafe_blocks(
-    root: &Path,
-    path: &Path,
-    lines: &[&str],
-    module: &str,
+    ctx: &FactContext<'_>,
     owner: &str,
-    is_test: bool,
-    selected: bool,
     block: &syn::Block,
     out: &mut Vec<UnsafeFact>,
 ) {
-    let mut visitor = UnsafeBlockCollector {
-        root,
-        path,
-        lines,
-        module,
-        owner,
-        is_test,
-        selected,
-        out,
-    };
+    let mut visitor = UnsafeBlockCollector { ctx, owner, out };
     visitor.visit_block(block);
 }
 
 struct UnsafeBlockCollector<'a> {
-    root: &'a Path,
-    path: &'a Path,
-    lines: &'a [&'a str],
-    module: &'a str,
+    ctx: &'a FactContext<'a>,
     owner: &'a str,
-    is_test: bool,
-    selected: bool,
     out: &'a mut Vec<UnsafeFact>,
 }
 
 impl<'ast> Visit<'ast> for UnsafeBlockCollector<'_> {
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
-        let loc = site(self.root, self.path, node.unsafe_token.span);
+        let loc = site(self.ctx.root, self.ctx.path, node.unsafe_token.span);
         self.out.push(UnsafeFact {
             owner: self.owner.to_string(),
-            module: self.module.to_string(),
+            module: self.ctx.module.to_string(),
             kind: "unsafe-block",
-            has_safety_comment: has_safety_comment(self.lines, loc.line),
+            has_safety_comment: has_safety_comment(self.ctx.lines, loc.line),
             site: loc,
-            is_test: self.is_test,
-            selected: self.selected,
+            is_test: self.ctx.is_test,
+            selected: self.ctx.selected,
         });
         syn::visit::visit_expr_unsafe(self, node);
     }
@@ -454,15 +439,9 @@ pub(crate) fn is_mutable_static_type(ty: &syn::Type) -> Option<String> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_ambient_static(
-    root: &Path,
-    path: &Path,
-    module: &str,
+    ctx: &FactContext<'_>,
     item: &syn::ItemStatic,
-    is_library: bool,
-    is_test: bool,
-    selected: bool,
     out: &mut Vec<AmbientStaticFact>,
 ) {
     let kind = if matches!(item.mutability, syn::StaticMutability::Mut(_)) {
@@ -472,13 +451,13 @@ pub(crate) fn collect_ambient_static(
     };
     if let Some(kind) = kind {
         out.push(AmbientStaticFact {
-            owner: format!("{module}::{}", item.ident),
-            module: module.to_string(),
+            owner: format!("{}::{}", ctx.module, item.ident),
+            module: ctx.module.to_string(),
             kind,
-            site: site(root, path, item.span()),
-            is_library,
-            is_test,
-            selected,
+            site: site(ctx.root, ctx.path, item.span()),
+            is_library: ctx.is_library,
+            is_test: ctx.is_test,
+            selected: ctx.selected,
         });
     }
 }

@@ -225,8 +225,22 @@ fn register_package(
             }),
     });
     register_targets(
-        discovery, package, name, active, inventory, targets, visited,
+        discovery,
+        package,
+        name,
+        active,
+        &mut TargetSink {
+            inventory,
+            targets,
+            visited,
+        },
     );
+}
+
+struct TargetSink<'a> {
+    inventory: &'a mut Inventory,
+    targets: &'a mut Vec<ScanTarget>,
+    visited: &'a mut BTreeSet<String>,
 }
 
 fn read_manifest(root: &Path, path: &Path, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
@@ -311,15 +325,12 @@ fn dependency_facts(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn register_targets(
     discovery: &Discovery<'_>,
     package: &Value,
     name: &str,
     active: &[String],
-    inventory: &mut Inventory,
-    targets: &mut Vec<ScanTarget>,
-    visited: &mut BTreeSet<String>,
+    sink: &mut TargetSink<'_>,
 ) {
     for target in package
         .get("targets")
@@ -346,16 +357,19 @@ fn register_targets(
             .unwrap_or(name)
             .replace('-', "_");
         let path = PathBuf::from(src);
-        if !visited.insert(format!("{}:{target_name}", path.display())) {
+        if !sink
+            .visited
+            .insert(format!("{}:{target_name}", path.display()))
+        {
             continue;
         }
         let selected = selected(discovery.root, &path, discovery.selections);
         if selected {
-            inventory
+            sink.inventory
                 .target_kinds
                 .extend(kinds.iter().map(|kind| (*kind).to_string()));
         }
-        targets.push(ScanTarget {
+        sink.targets.push(ScanTarget {
             path,
             package_name: name.to_string(),
             name: target_name.clone(),
@@ -404,19 +418,22 @@ fn collect_target(
     inventory: &mut Inventory,
 ) {
     let mut local = Inventory::default();
-    scan_file(
+    let cfg = FileScanConfig {
         root,
-        &target.path,
-        &target.package_name,
-        &target.name,
-        &target.key,
-        target.is_library,
-        target.is_test,
-        target.selected,
+        package: &target.package_name,
+        target: &target.key,
+        is_library: target.is_library,
+        is_test: target.is_test,
+        selected: target.selected,
+        is_root: true,
         selections,
-        &target.features,
+        features: &target.features,
         target_triple,
-        true,
+    };
+    scan_file(
+        &cfg,
+        &target.path,
+        &target.name,
         Some(content),
         &mut local,
         &mut BTreeSet::new(),
@@ -541,20 +558,24 @@ fn declared_features(package: &Value, dependencies: &[Dependency]) -> BTreeSet<S
     features
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_file(
-    root: &Path,
-    path: &Path,
-    package: &str,
-    module: &str,
-    target: &str,
+#[derive(Clone, Copy)]
+struct FileScanConfig<'a> {
+    root: &'a Path,
+    package: &'a str,
+    target: &'a str,
     is_library: bool,
     is_test: bool,
-    selected_flag: bool,
-    selections: &[PathBuf],
-    features: &[String],
-    target_triple: &str,
+    selected: bool,
     is_root: bool,
+    selections: &'a [PathBuf],
+    features: &'a [String],
+    target_triple: &'a str,
+}
+
+fn scan_file(
+    cfg: &FileScanConfig<'_>,
+    path: &Path,
+    module: &str,
     preloaded: Option<std::io::Result<String>>,
     inv: &mut Inventory,
     stack: &mut BTreeSet<PathBuf>,
@@ -563,40 +584,40 @@ fn scan_file(
         return;
     }
     let rel_path = path
-        .strip_prefix(root)
+        .strip_prefix(cfg.root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
     inv.modules.push(Module {
         name: module.to_string(),
-        target: target.to_string(),
+        target: cfg.target.to_string(),
         path: path.to_path_buf(),
         site: Site {
             path: rel_path,
             line: 1,
             column: 1,
         },
-        selected: selected_flag,
+        selected: cfg.selected,
     });
-    let Some((content, ast)) = read_source_ast(root, path, preloaded, selected_flag, inv) else {
+    let Some((content, ast)) = read_source_ast(cfg.root, path, preloaded, cfg.selected, inv) else {
         stack.remove(path);
         return;
     };
     let lines: Vec<&str> = content.lines().collect();
-    let module_dir = module_directory(path, is_root);
+    let module_dir = module_directory(path, cfg.is_root);
     let scope = ScanScope {
-        root,
+        root: cfg.root,
         path,
-        package,
+        package: cfg.package,
         module_dir: &module_dir,
         module,
-        target,
-        is_library,
-        is_test,
-        selected: selected_flag,
-        selections,
-        features,
-        target_triple,
+        target: cfg.target,
+        is_library: cfg.is_library,
+        is_test: cfg.is_test,
+        selected: cfg.selected,
+        selections: cfg.selections,
+        features: cfg.features,
+        target_triple: cfg.target_triple,
         lines: &lines,
     };
     scan_items_scoped(&scope, &ast.items, inv, stack);
@@ -660,6 +681,22 @@ struct ScanScope<'a> {
     lines: &'a [&'a str],
 }
 
+impl<'a> ScanScope<'a> {
+    fn fact_ctx(&self) -> facts::FactContext<'a> {
+        facts::FactContext {
+            root: self.root,
+            path: self.path,
+            package: self.package,
+            module: self.module,
+            target: self.target,
+            is_library: self.is_library,
+            is_test: self.is_test,
+            selected: self.selected,
+            lines: self.lines,
+        }
+    }
+}
+
 fn active_source(
     scope: &ScanScope<'_>,
     attrs: &[syn::Attribute],
@@ -706,15 +743,7 @@ fn scan_items_scoped(
         if !active_source(scope, attrs, item.span(), "item", inv) {
             continue;
         }
-        facts::collect_allow_attrs(
-            scope.root,
-            scope.path,
-            scope.module,
-            attrs,
-            scope.is_test,
-            scope.selected,
-            &mut inv.allow_attrs,
-        );
+        facts::collect_allow_attrs(&scope.fact_ctx(), attrs, &mut inv.allow_attrs);
         if scope.is_test {
             facts::collect_test_hazards_items(
                 scope.root,
@@ -736,15 +765,7 @@ fn collect_item_cfg_facts(
     attrs: &[syn::Attribute],
     inv: &mut Inventory,
 ) {
-    facts::collect_feature_cfgs(
-        scope.root,
-        scope.path,
-        scope.package,
-        scope.module,
-        attrs,
-        scope.selected,
-        &mut inv.feature_cfgs,
-    );
+    facts::collect_feature_cfgs(&scope.fact_ctx(), attrs, &mut inv.feature_cfgs);
     if let syn::Item::Macro(mac) = item {
         facts::collect_exclusive_compile_error(
             scope.root,
@@ -836,16 +857,7 @@ fn scan_static_item(scope: &ScanScope<'_>, item: &syn::ItemStatic, inv: &mut Inv
         facts::is_ffi_item(&item.attrs, None),
         inv,
     );
-    facts::collect_ambient_static(
-        scope.root,
-        scope.path,
-        scope.module,
-        item,
-        scope.is_library,
-        scope.is_test,
-        scope.selected,
-        &mut inv.ambient_statics,
-    );
+    facts::collect_ambient_static(&scope.fact_ctx(), item, &mut inv.ambient_statics);
 }
 
 fn record_pub_if_public(
@@ -859,17 +871,11 @@ fn record_pub_if_public(
 ) {
     if matches!(vis, syn::Visibility::Public(_)) {
         facts::record_public_item(
-            scope.root,
-            scope.path,
-            scope.module,
-            scope.target,
+            &scope.fact_ctx(),
             ident,
             kind,
             span,
-            scope.is_library,
-            scope.is_test,
             is_ffi,
-            scope.selected,
             &mut inv.public_items,
         );
     }
@@ -883,17 +889,11 @@ fn scan_free_fn(scope: &ScanScope<'_>, function_item: &syn::ItemFn, inv: &mut In
     let is_pub = matches!(function_item.vis, syn::Visibility::Public(_));
     if is_pub && ident != "main" {
         facts::record_public_item(
-            scope.root,
-            scope.path,
-            scope.module,
-            scope.target,
+            &scope.fact_ctx(),
             &ident,
             "fn",
             function_item.sig.span(),
-            scope.is_library,
-            scope.is_test,
             facts::is_ffi_item(&function_item.attrs, function_item.sig.abi.as_ref()),
-            scope.selected,
             &mut inv.public_items,
         );
     }
@@ -942,23 +942,19 @@ fn scan_module(
         scan_items_scoped(&child_scope, contents, inv, stack);
     } else {
         let file = module_file(scope.path, scope.module_dir, item);
-        scan_file(
-            scope.root,
-            &file,
-            scope.package,
-            &child,
-            scope.target,
-            scope.is_library,
-            scope.is_test,
-            selected(scope.root, &file, scope.selections),
-            scope.selections,
-            scope.features,
-            scope.target_triple,
-            false,
-            None,
-            inv,
-            stack,
-        );
+        let cfg = FileScanConfig {
+            root: scope.root,
+            package: scope.package,
+            target: scope.target,
+            is_library: scope.is_library,
+            is_test: scope.is_test,
+            selected: selected(scope.root, &file, scope.selections),
+            is_root: false,
+            selections: scope.selections,
+            features: scope.features,
+            target_triple: scope.target_triple,
+        };
+        scan_file(&cfg, &file, &child, None, inv, stack);
     }
 }
 
@@ -998,29 +994,12 @@ fn record_function(
         &mut inv.imports,
     );
     record_function_unsafe(scope, &qualified, sig, body, inv);
-    inv.functions.push(function(
-        scope.root,
-        scope.path,
-        scope.module,
-        scope.target,
-        owner,
-        sig,
-        body,
-        is_public,
-        scope.is_library,
-        scope.is_test,
-        scope.selected,
-    ));
+    let ctx = scope.fact_ctx();
+    inv.functions
+        .push(function(&ctx, owner, sig, body, is_public));
     collect_nested_functions(
-        scope.root,
-        scope.path,
-        scope.lines,
-        scope.module,
-        scope.target,
+        &ctx,
         &qualified,
-        scope.is_library,
-        scope.is_test,
-        scope.selected,
         body,
         &mut inv.functions,
         &mut inv.unsafe_sites,
@@ -1046,17 +1025,7 @@ fn record_function_unsafe(
             selected: scope.selected,
         });
     }
-    facts::collect_unsafe_blocks(
-        scope.root,
-        scope.path,
-        scope.lines,
-        scope.module,
-        qualified,
-        scope.is_test,
-        scope.selected,
-        body,
-        &mut inv.unsafe_sites,
-    );
+    facts::collect_unsafe_blocks(&scope.fact_ctx(), qualified, body, &mut inv.unsafe_sites);
 }
 
 fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
@@ -1094,15 +1063,8 @@ fn scan_impl_method(
     method: &syn::ImplItemFn,
     inv: &mut Inventory,
 ) {
-    facts::collect_feature_cfgs(
-        scope.root,
-        scope.path,
-        scope.package,
-        scope.module,
-        &method.attrs,
-        scope.selected,
-        &mut inv.feature_cfgs,
-    );
+    let ctx = scope.fact_ctx();
+    facts::collect_feature_cfgs(&ctx, &method.attrs, &mut inv.feature_cfgs);
     if !active_source(scope, &method.attrs, method.span(), "method", inv) {
         return;
     }
@@ -1115,15 +1077,7 @@ fn scan_impl_method(
             &mut inv.validators,
         );
     }
-    facts::collect_allow_attrs(
-        scope.root,
-        scope.path,
-        scope.module,
-        &method.attrs,
-        scope.is_test,
-        scope.selected,
-        &mut inv.allow_attrs,
-    );
+    facts::collect_allow_attrs(&ctx, &method.attrs, &mut inv.allow_attrs);
     record_function(
         scope,
         owner,
@@ -1182,15 +1136,7 @@ fn scan_trait_methods(
         let syn::TraitItem::Fn(method) = member else {
             continue;
         };
-        facts::collect_feature_cfgs(
-            scope.root,
-            scope.path,
-            scope.package,
-            scope.module,
-            &method.attrs,
-            scope.selected,
-            &mut inv.feature_cfgs,
-        );
+        facts::collect_feature_cfgs(&scope.fact_ctx(), &method.attrs, &mut inv.feature_cfgs);
         if !active_source(scope, &method.attrs, method.span(), "trait method", inv) {
             continue;
         }
@@ -1368,31 +1314,16 @@ fn collect_block_imports(
     collector.visit_block(block);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_nested_functions(
-    root: &Path,
-    path: &Path,
-    lines: &[&str],
-    module: &str,
-    target: &str,
+    ctx: &facts::FactContext<'_>,
     owner: &str,
-    is_library: bool,
-    is_test: bool,
-    selected: bool,
     block: &syn::Block,
     output: &mut Vec<Function>,
     unsafe_sites: &mut Vec<UnsafeFact>,
 ) {
     let mut collector = NestedFunctions {
-        root,
-        path,
-        lines,
-        module,
-        target,
+        ctx,
         owner: owner.to_string(),
-        is_library,
-        is_test,
-        selected,
         output,
         unsafe_sites,
     };
@@ -1400,15 +1331,8 @@ fn collect_nested_functions(
 }
 
 struct NestedFunctions<'a> {
-    root: &'a Path,
-    path: &'a Path,
-    lines: &'a [&'a str],
-    module: &'a str,
-    target: &'a str,
+    ctx: &'a facts::FactContext<'a>,
     owner: String,
-    is_library: bool,
-    is_test: bool,
-    selected: bool,
     output: &'a mut Vec<Function>,
     unsafe_sites: &'a mut Vec<UnsafeFact>,
 }
@@ -1417,40 +1341,24 @@ impl<'ast> Visit<'ast> for NestedFunctions<'_> {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         let qualified = format!("{}::{}", self.owner, item.sig.ident);
         if let Some(unsafety) = item.sig.unsafety {
-            let loc = site(self.root, self.path, unsafety.span);
+            let loc = site(self.ctx.root, self.ctx.path, unsafety.span);
             self.unsafe_sites.push(UnsafeFact {
                 owner: qualified.clone(),
-                module: self.module.to_string(),
+                module: self.ctx.module.to_string(),
                 kind: "unsafe-fn",
-                has_safety_comment: facts::has_safety_comment(self.lines, loc.line),
+                has_safety_comment: facts::has_safety_comment(self.ctx.lines, loc.line),
                 site: loc,
-                is_test: self.is_test,
-                selected: self.selected,
+                is_test: self.ctx.is_test,
+                selected: self.ctx.selected,
             });
         }
-        facts::collect_unsafe_blocks(
-            self.root,
-            self.path,
-            self.lines,
-            self.module,
-            &qualified,
-            self.is_test,
-            self.selected,
-            &item.block,
-            self.unsafe_sites,
-        );
+        facts::collect_unsafe_blocks(self.ctx, &qualified, &item.block, self.unsafe_sites);
         self.output.push(function(
-            self.root,
-            self.path,
-            self.module,
-            self.target,
+            self.ctx,
             &self.owner,
             &item.sig,
             &item.block,
             false,
-            self.is_library,
-            self.is_test,
-            self.selected,
         ));
         let previous = std::mem::replace(&mut self.owner, qualified);
         self.visit_block(&item.block);
@@ -1487,19 +1395,12 @@ impl<'ast> Visit<'ast> for BlockImports<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn function(
-    root: &Path,
-    path: &Path,
-    module: &str,
-    target: &str,
+    ctx: &facts::FactContext<'_>,
     owner: &str,
     sig: &syn::Signature,
     body: &syn::Block,
     is_public: bool,
-    is_library: bool,
-    is_test: bool,
-    selected: bool,
 ) -> Function {
     let params = sig
         .inputs
@@ -1524,9 +1425,9 @@ fn function(
     };
     Function {
         name: format!("{owner}::{}", sig.ident),
-        module: module.to_string(),
-        target: target.to_string(),
-        site: site(root, path, sig.span()),
+        module: ctx.module.to_string(),
+        target: ctx.target.to_string(),
+        site: site(ctx.root, ctx.path, sig.span()),
         end_line: body
             .stmts
             .last()
@@ -1534,15 +1435,15 @@ fn function(
                 statement.span().end().line
             }),
         is_public,
-        is_library,
-        is_test,
+        is_library: ctx.is_library,
+        is_test: ctx.is_test,
         is_async: sig.asyncness.is_some(),
         params,
         param_types,
         return_type_paths,
         body: body.clone(),
         output: sig.output.clone(),
-        selected,
+        selected: ctx.selected,
     }
 }
 

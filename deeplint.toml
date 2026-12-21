@@ -1,0 +1,31 @@
+# Architectural policies for deeplint-rs itself.
+
+[[module_policies]]
+name = "Keep domain model leaf independent of all peer modules"
+modules = ["deeplint_rs::model"]
+forbidden = ["deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules", "deeplint_rs::compare"]
+
+[[module_policies]]
+name = "Keep config independent of source, rules, and compare"
+modules = ["deeplint_rs::config"]
+allowed = ["deeplint_rs::model"]
+
+[[module_policies]]
+name = "Keep compare independent of source and rules"
+modules = ["deeplint_rs::compare"]
+allowed = ["deeplint_rs::model"]
+
+[[module_policies]]
+name = "Keep source adapters independent of rule evaluation"
+modules = ["deeplint_rs::source", "deeplint_rs::source_facts"]
+allowed = ["deeplint_rs::model", "deeplint_rs::source_facts"]
+
+[[module_policies]]
+name = "Keep rules_common a pure leaf for rule evaluators"
+modules = ["deeplint_rs::rules_common"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source"]
+
+[[module_policies]]
+name = "Keep rules_extended acyclic with rules"
+modules = ["deeplint_rs::rules_extended"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules_common"]

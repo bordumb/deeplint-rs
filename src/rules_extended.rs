@@ -304,6 +304,15 @@ fn boundary_type_leakage(
     }
 }
 
+struct LeakCheck<'a> {
+    policy: &'a crate::config::TypeBoundaryPolicy,
+    target: &'a str,
+    module: &'a str,
+    aliases: &'a ModuleAliasMap,
+    config: &'a Config,
+    context: &'a Context,
+}
+
 fn check_fn_type_leakage(
     inv: &Inventory,
     policy: &crate::config::TypeBoundaryPolicy,
@@ -320,30 +329,21 @@ fn check_fn_type_leakage(
         if !policy.modules.iter().any(|m| prefix(m, &f.module, "::")) {
             continue;
         }
-        check_leaked_types(
+        let check = LeakCheck {
             policy,
-            &f.target,
-            &f.module,
-            &f.name,
-            &f.site,
-            &f.param_types,
-            "parameter",
+            target: &f.target,
+            module: &f.module,
             aliases,
             config,
             context,
-            out,
-        );
+        };
+        check_leaked_types(&check, &f.name, &f.site, &f.param_types, "parameter", out);
         check_leaked_types(
-            policy,
-            &f.target,
-            &f.module,
+            &check,
             &f.name,
             &f.site,
             &f.return_type_paths,
             "return",
-            aliases,
-            config,
-            context,
             out,
         );
     }
@@ -365,43 +365,34 @@ fn check_struct_type_leakage(
         if !policy.modules.iter().any(|m| prefix(m, &s.module, "::")) {
             continue;
         }
+        let check = LeakCheck {
+            policy,
+            target: &s.target,
+            module: &s.module,
+            aliases,
+            config,
+            context,
+        };
         for field in &s.pub_fields {
             let owner = format!("{}::{}", s.name, field.name);
-            check_leaked_types(
-                policy,
-                &s.target,
-                &s.module,
-                &owner,
-                &field.site,
-                &field.type_paths,
-                "field",
-                aliases,
-                config,
-                context,
-                out,
-            );
+            check_leaked_types(&check, &owner, &field.site, &field.type_paths, "field", out);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_leaked_types(
-    policy: &crate::config::TypeBoundaryPolicy,
-    target: &str,
-    module: &str,
+    check: &LeakCheck<'_>,
     owner: &str,
     site: &Site,
     type_paths: &[String],
     position: &'static str,
-    aliases: &ModuleAliasMap,
-    config: &Config,
-    context: &Context,
     out: &mut Vec<Finding>,
 ) {
     let mut reported = BTreeSet::new();
     for raw in type_paths {
-        let resolved = resolve_type_or_call(target, module, raw, aliases);
-        if !policy
+        let resolved = resolve_type_or_call(check.target, check.module, raw, check.aliases);
+        if !check
+            .policy
             .forbidden
             .iter()
             .any(|forb| prefix(forb, &resolved, "::"))
@@ -413,15 +404,15 @@ fn check_leaked_types(
         }
         emit(
             out,
-            config,
-            context,
+            check.config,
+            check.context,
             "boundary-type-leakage",
             site,
             format!(
                 "{} exposes {} ({}) in a public {} under policy {}. Consider wrapping it in a domain-owned type; retain if callers are meant to depend on this external contract.",
-                owner, raw, resolved, position, policy.name
+                owner, raw, resolved, position, check.policy.name
             ),
-            json!({"policy":policy.name,"owner":owner,"leaked_type":raw,"resolved_type":resolved,"position":position}),
+            json!({"policy":check.policy.name,"owner":owner,"leaked_type":raw,"resolved_type":resolved,"position":position}),
         );
     }
 }
