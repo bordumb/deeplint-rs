@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use config::{Config, RULES};
 use deeplint_rs::{compare, config, model, rules, source};
-use model::{Context, Diagnostic};
+use model::{Context, Diagnostic, StructureSnapshot};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,8 @@ struct Summary<'a> {
     advisories: usize,
     diagnostics: usize,
     context: &'a Context,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structure: Option<&'a StructureSnapshot>,
 }
 
 fn main() {
@@ -118,14 +120,14 @@ fn check(
         Ok(p) => p,
         Err(e) => {
             diagnostics.push(Diagnostic::new("working-directory", e.to_string(), None));
-            return print_report(format, &[], &diagnostics, &empty_context());
+            return print_report(format, &[], &diagnostics, &empty_context(), None);
         }
     };
     let (manifest, root) = match discover_workspace(&cwd, paths) {
         Ok(data) => data,
         Err(d) => {
             diagnostics.push(d);
-            return print_report(format, &[], &diagnostics, &empty_context());
+            return print_report(format, &[], &diagnostics, &empty_context(), None);
         }
     };
     let config = read_config(&root, &mut diagnostics);
@@ -143,22 +145,22 @@ fn check(
             format!("unknown target triple {}", context.target),
             None,
         ));
-        return print_report(format, &[], &diagnostics, &context);
+        return print_report(format, &[], &diagnostics, &context, None);
     }
     let mut inventory =
         match scan_selected_workspace(&manifest, &cwd, paths, jobs, &context, &mut diagnostics) {
             Ok(inventory) => inventory,
             Err(d) => {
                 diagnostics.push(d);
-                return print_report(format, &[], &diagnostics, &context);
+                return print_report(format, &[], &diagnostics, &context, None);
             }
         };
     complete_context(&mut context, &inventory);
     validate_selected_sources(&cwd, paths, &inventory, &mut diagnostics);
     validate_policy_symbols(&config, &inventory, &mut diagnostics);
     diagnostics.append(&mut inventory.diagnostics);
-    let findings = rules::evaluate(&inventory, &config, &context);
-    print_report(format, &findings, &diagnostics, &context)
+    let (findings, structure) = rules::evaluate_with_structure(&inventory, &config, &context);
+    print_report(format, &findings, &diagnostics, &context, Some(&structure))
 }
 
 fn read_config(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Config {
@@ -223,7 +225,7 @@ fn analysis_context(
         ));
     }
     let features = if cli_features.is_empty() {
-        config.analysis.features.clone()
+        config.analysis().features.clone()
     } else {
         cli_features.to_vec()
     };
@@ -237,11 +239,11 @@ fn analysis_context(
             None,
         ));
     }
-    let chosen_target = requested_target.or(config.analysis.target.clone());
+    let chosen_target = requested_target.or(config.analysis().target.clone());
     let context = Context {
         target: chosen_target.clone().unwrap_or_else(host_target),
         features,
-        default_features: config.analysis.default_features && !no_default_features,
+        default_features: config.analysis().default_features && !no_default_features,
         packages: vec![],
         target_kinds: vec![],
     };
@@ -329,25 +331,37 @@ fn validate_policy_symbols(
     inventory: &source::Inventory,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for name in &config.review.compatibility_facades {
+    for name in &config.review().compatibility_facades {
         validate_unique_symbol(name, "compatibility facade", inventory, diagnostics);
     }
-    for policy in &config.hot_path_policies {
+    for policy in config.hot_path_policies() {
         validate_hot_path(policy, inventory, diagnostics);
     }
     let names = config
-        .outcome_policies
+        .outcome_policies()
         .iter()
         .flat_map(|policy| policy.functions.iter())
         .chain(
             config
-                .history_path_policies
+                .history_path_policies()
                 .iter()
                 .flat_map(|policy| policy.requests.iter().chain(policy.scanners.iter())),
         )
         .chain(
             config
-                .review
+                .call_path_policies()
+                .iter()
+                .flat_map(|policy| policy.from.iter().chain(policy.to.iter())),
+        )
+        .chain(
+            config
+                .effect_result_policies()
+                .iter()
+                .flat_map(|policy| policy.callees.iter()),
+        )
+        .chain(
+            config
+                .review()
                 .independent_similarity_pairs
                 .iter()
                 .flat_map(|pair| pair.iter()),
@@ -559,6 +573,7 @@ fn print_report(
     findings: &[model::Finding],
     diagnostics: &[Diagnostic],
     context: &Context,
+    structure: Option<&StructureSnapshot>,
 ) -> i32 {
     let errors = findings
         .iter()
@@ -582,6 +597,7 @@ fn print_report(
                 advisories,
                 diagnostics: diagnostics.len(),
                 context,
+                structure,
             },
         );
     } else {

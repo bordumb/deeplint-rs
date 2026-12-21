@@ -35,18 +35,28 @@ pub const RULES: &[RuleSpec] = &[
         Severity::Error,
         "Cargo manifest dependencies",
         "A package boundary can be crossed before source imports are reviewed.",
-        "A selected core package directly declares a forbidden adapter crate.",
-        "A similarly named package is not an exact match.",
+        "A selected core package directly declares a forbidden or unlisted adapter crate.",
+        "An allowed dependency or similarly named package is not a violation.",
         "Move the dependency to its owning adapter crate.",
         "A declaration does not prove the dependency is exercised."
+    ),
+    rule!(
+        "forbidden-transitive-crate-dependency",
+        Severity::Error,
+        "resolved Cargo dependency graph",
+        "A package can transitively pull in a prohibited crate through a helper dependency.",
+        "A selected core package reaches a forbidden crate through a workspace or external dependency chain.",
+        "An unlinked package or inactive optional dependency does not qualify.",
+        "Decouple the intermediate crate or gate the dependency behind an adapter feature.",
+        "A resolved dependency edge does not prove the transitive API is called at runtime."
     ),
     rule!(
         "forbidden-module-use",
         Severity::Error,
         "resolved Rust use items",
         "A source import can cross an architectural module boundary.",
-        "A domain module uses an item from a prohibited adapter module.",
-        "An unresolved or similarly named module does not match.",
+        "A domain module uses an item from a prohibited or unlisted adapter module.",
+        "An allowed import, self-module item, or similarly named module does not match.",
         "Move the use behind the intended boundary.",
         "Only resolved source imports are checked."
     ),
@@ -59,6 +69,176 @@ pub const RULES: &[RuleSpec] = &[
         "A glob or unselected edge cannot establish a cycle.",
         "Extract a shared owner for the exchanged behavior.",
         "This is declared coupling, not a runtime call cycle."
+    ),
+    rule!(
+        "module-coupling-hub",
+        Severity::Advisory,
+        "selected internal modules",
+        "A module with both high fan-in and high fan-out concentrates coupling across the crate.",
+        "A module is imported by many peers while also importing many peers.",
+        "A leaf types module with high fan-in and zero fan-out is not a hub.",
+        "Split unrelated responsibilities so callers depend on narrower modules.",
+        "Some orchestrator or facade modules legitimately coordinate several peers."
+    ),
+    rule!(
+        "boundary-type-leakage",
+        Severity::Error,
+        "configured public module boundaries",
+        "Exposing adapter or third-party types in public signatures couples callers to internal dependencies.",
+        "A public function or struct field in a boundary module exposes a forbidden crate or module type.",
+        "A private helper or a domain-owned type does not qualify.",
+        "Introduce a domain-owned type or trait at the module boundary.",
+        "Only resolved type paths in signatures and public fields are checked."
+    ),
+    rule!(
+        "ambient-global-state",
+        Severity::Advisory,
+        "non-test library modules",
+        "Reading process-global environment, clock, or mutable statics hides inputs and breaks test isolation.",
+        "A library module reads std::env::var or declares a shared OnceLock outside bootstrap modules.",
+        "A binary CLI entrypoint or configured ambient_allowed_modules entry is exempt.",
+        "Inject configuration, clock, or state explicitly through parameters or a context struct.",
+        "Some process-wide caches or telemetry registries are intentionally global."
+    ),
+    rule!(
+        "invariant-bypass-pub-fields",
+        Severity::Advisory,
+        "public structs with validators",
+        "Exposing pub fields on a validated struct lets callers construct or mutate invalid states directly.",
+        "A pub struct has both pub fields and a fallible constructor or validate method.",
+        "A plain DTO without validators or a struct with private or pub(crate) fields is exempt.",
+        "Make fields private or pub(crate) and expose read-only accessors.",
+        "Wire or serialization DTOs may intentionally keep fields public when validated at ingress."
+    ),
+    rule!(
+        "overbroad-pub-visibility",
+        Severity::Advisory,
+        "binary targets and configured internal modules",
+        "Marking internal items pub obscures the real module boundary and invites unintended coupling.",
+        "A binary crate declares pub fn helper or an internal module exposes pub items.",
+        "fn main(), trait impls, FFI items, and pub(crate) declarations are exempt.",
+        "Narrow visibility to pub(crate), pub(super), or private.",
+        "Shared source files compiled into both lib and bin targets may require pub."
+    ),
+    rule!(
+        "wildcard-reexport",
+        Severity::Advisory,
+        "non-test, non-prelude pub use items",
+        "Wildcard re-exports make public API surfaces implicit and can hide unintended symbol exposure.",
+        "A module exports pub use inner::* outside a prelude module.",
+        "Explicit pub use lists and curated prelude modules are exempt.",
+        "List the intentionally re-exported symbols explicitly.",
+        "Curated prelude modules may legitimately re-export a glob."
+    ),
+    rule!(
+        "facade-boundary-bypass",
+        Severity::Error,
+        "configured facade boundaries",
+        "Importing internal submodules directly bypasses the facade module intended to own the contract.",
+        "An external module imports a deep submodule beneath a configured facade.",
+        "Imports inside the facade subtree or imports of items re-exported by the facade are exempt.",
+        "Import through the facade module and re-export the needed item if it belongs to the contract.",
+        "Only resolved source imports are checked."
+    ),
+    rule!(
+        "non-additive-feature",
+        Severity::Advisory,
+        "feature-gated items and compile_error guards",
+        "Cargo features are unified additively across a workspace; negated or mutually exclusive features break unification.",
+        "Code uses #[cfg(not(feature = \"a\"))] or gates compile_error! on two features together.",
+        "Additive #[cfg(feature = \"a\")] and target-OS negations are exempt.",
+        "Model alternative backends as additive opt-in types or runtime configuration.",
+        "Binary-only feature switches may intentionally be mutually exclusive."
+    ),
+    rule!(
+        "workspace-dependency-drift",
+        Severity::Advisory,
+        "workspace Cargo manifests and feature gates",
+        "Divergent dependency specs or undeclared feature names cause duplicate compilation and dead cfg branches.",
+        "Two workspace members pin different versions/default-features, bypass [workspace.dependencies], or gate on an undeclared feature.",
+        "Members using workspace = true or matching specs and declared features are exempt.",
+        "Align dependency declarations via [workspace.dependencies] and declare all checked features.",
+        "Intentional multi-version coexistence or cfg flags set by build scripts may explain a finding."
+    ),
+    rule!(
+        "opaque-library-error",
+        Severity::Advisory,
+        "public library function signatures",
+        "Returning anyhow::Result or Box<dyn Error> from a library hides structured variants from callers.",
+        "A public library function returns anyhow::Result or Result<_, Box<dyn Error>>.",
+        "Binary CLI functions and typed error enums are exempt.",
+        "Return a concrete error enum that callers can match on.",
+        "Application-internal helper crates may intentionally use an opaque error type."
+    ),
+    rule!(
+        "library-panic-surface",
+        Severity::Advisory,
+        "non-test library functions",
+        "Panicking inside library code denies callers the chance to handle failures or preserve partial outcomes.",
+        "A non-test library function calls unwrap(), expect(), panic!(), todo!(), or unimplemented!().",
+        "Binary targets, test code, and Result-returning error propagation are exempt.",
+        "Propagate a structured Result or Option to the caller instead of panicking.",
+        "Infallible invariants proven locally may legitimately use expect with a clear reason."
+    ),
+    rule!(
+        "discarded-effect-result",
+        Severity::Advisory,
+        "configured effectful callees",
+        "Discarding the result of a commit or publication call hides failures from callers.",
+        "Code discards a configured callee with let _ = commit() or commit().ok().",
+        "Propagating or matching on the returned Result is exempt.",
+        "Handle or return the error outcome explicitly so callers observe failure.",
+        "Best-effort cleanup or telemetry calls may intentionally ignore errors."
+    ),
+    rule!(
+        "unsafe-outside-allowed-modules",
+        Severity::Advisory,
+        "non-test unsafe blocks and declarations",
+        "Quarantining unsafe code into dedicated modules with SAFETY comments keeps soundness audits bounded.",
+        "Non-test code uses unsafe outside unsafe_allowed_modules or without an adjacent // SAFETY: comment.",
+        "Code inside an allowed module with an adjacent // SAFETY: comment is exempt.",
+        "Move the unsafe operation into a dedicated module and document the upheld safety invariant.",
+        "A SAFETY comment is a review prompt, not proof of soundness."
+    ),
+    rule!(
+        "blocking-in-async",
+        Severity::Advisory,
+        "async functions and async blocks",
+        "Calling blocking OS I/O or thread sleep directly inside async code can stall executor worker threads.",
+        "An async fn directly calls std::fs::read_to_string or std::thread::sleep.",
+        "Synchronous functions or calls wrapped in spawn_blocking are exempt.",
+        "Use async I/O or offload blocking work to spawn_blocking.",
+        "Short blocking operations on dedicated or single-threaded executors may be acceptable."
+    ),
+    rule!(
+        "forbidden-call-path",
+        Severity::Advisory,
+        "configured static call-path policies",
+        "A caller reaching a prohibited target across helper layers can violate runtime or architectural invariants.",
+        "A configured source function reaches a configured target function via statically resolved calls.",
+        "A caller with no resolved path to the target does not qualify.",
+        "Break the call chain by injecting a boundary adapter or moving the work off the restricted path.",
+        "Static call paths do not prove runtime reachability or latency."
+    ),
+    rule!(
+        "kitchen-sink-trait",
+        Severity::Advisory,
+        "Rust trait definitions",
+        "Oversized traits force every implementation and test double to implement unrelated capabilities.",
+        "A trait declares at least the configured threshold of required methods.",
+        "A focused trait with fewer required methods is exempt.",
+        "Split the trait along caller-facing capabilities so consumers depend only on what they use.",
+        "Cohesive protocol or visitor traits may intentionally declare many methods."
+    ),
+    rule!(
+        "test-isolation-hazard",
+        Severity::Advisory,
+        "integration tests and #[cfg(test)] modules",
+        "Mutating process-global state or sharing hardcoded temp paths causes flaky, order-dependent tests.",
+        "A test calls std::env::set_var, uses /tmp/, declares a mutable static, or uses bare #[ignore].",
+        "Tests using tempfile::TempDir, isolated state, or #[ignore = \"reason\"] are exempt.",
+        "Use per-test temporary directories, injected configuration, and documented ignore reasons.",
+        "Explicitly serialized integration tests may intentionally mutate process state."
     ),
     rule!(
         "long-function",
@@ -156,23 +336,33 @@ pub const RULES: &[RuleSpec] = &[
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
-    pub analysis: Analysis,
+    pub(crate) analysis: Analysis,
     #[serde(default)]
-    pub rules: BTreeMap<String, String>,
+    pub(crate) rules: BTreeMap<String, String>,
     #[serde(default)]
-    pub review: Review,
+    pub(crate) review: Review,
     #[serde(default)]
-    pub crate_policies: Vec<CratePolicy>,
+    pub(crate) crate_policies: Vec<CratePolicy>,
     #[serde(default)]
-    pub module_policies: Vec<ModulePolicy>,
+    pub(crate) transitive_crate_policies: Vec<TransitiveCratePolicy>,
     #[serde(default)]
-    pub hot_path_policies: Vec<HotPathPolicy>,
+    pub(crate) module_policies: Vec<ModulePolicy>,
     #[serde(default)]
-    pub outcome_policies: Vec<OutcomePolicy>,
+    pub(crate) type_boundary_policies: Vec<TypeBoundaryPolicy>,
     #[serde(default)]
-    pub history_path_policies: Vec<HistoryPathPolicy>,
+    pub(crate) facade_policies: Vec<FacadePolicy>,
     #[serde(default)]
-    pub per_file_ignores: BTreeMap<String, Vec<String>>,
+    pub(crate) hot_path_policies: Vec<HotPathPolicy>,
+    #[serde(default)]
+    pub(crate) outcome_policies: Vec<OutcomePolicy>,
+    #[serde(default)]
+    pub(crate) history_path_policies: Vec<HistoryPathPolicy>,
+    #[serde(default)]
+    pub(crate) call_path_policies: Vec<CallPathPolicy>,
+    #[serde(default)]
+    pub(crate) effect_result_policies: Vec<EffectResultPolicy>,
+    #[serde(default)]
+    pub(crate) per_file_ignores: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -206,11 +396,31 @@ pub struct Review {
     pub compatibility_facades: Vec<String>,
     #[serde(default)]
     pub independent_similarity_pairs: Vec<[String; 2]>,
+    #[serde(default)]
+    pub ambient_allowed_modules: Vec<String>,
+    #[serde(default)]
+    pub internal_modules: Vec<String>,
+    #[serde(default)]
+    pub unsafe_allowed_modules: Vec<String>,
+    pub module_hub_fan_in: Option<usize>,
+    pub module_hub_fan_out: Option<usize>,
+    pub kitchen_sink_trait_methods: Option<usize>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CratePolicy {
+    pub name: String,
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub forbidden: Vec<String>,
+    #[serde(default)]
+    pub allowed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransitiveCratePolicy {
     pub name: String,
     pub packages: Vec<String>,
     pub forbidden: Vec<String>,
@@ -221,7 +431,27 @@ pub struct CratePolicy {
 pub struct ModulePolicy {
     pub name: String,
     pub modules: Vec<String>,
+    #[serde(default)]
     pub forbidden: Vec<String>,
+    #[serde(default)]
+    pub allowed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeBoundaryPolicy {
+    pub name: String,
+    pub modules: Vec<String>,
+    pub forbidden: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FacadePolicy {
+    pub name: String,
+    pub facade: String,
+    #[serde(default)]
+    pub internal_prefixes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +477,23 @@ pub struct HistoryPathPolicy {
     pub name: String,
     pub requests: Vec<String>,
     pub scanners: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallPathPolicy {
+    pub name: String,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectResultPolicy {
+    pub name: String,
+    pub callees: Vec<String>,
 }
 
 impl Config {
@@ -300,6 +547,34 @@ impl Config {
         self.per_file_ignores
             .iter()
             .any(|(pattern, rules)| rules.iter().any(|r| r == rule) && glob_match(pattern, path))
+    }
+
+    pub fn analysis(&self) -> &Analysis {
+        &self.analysis
+    }
+
+    pub fn review(&self) -> &Review {
+        &self.review
+    }
+
+    pub fn hot_path_policies(&self) -> &[HotPathPolicy] {
+        &self.hot_path_policies
+    }
+
+    pub fn outcome_policies(&self) -> &[OutcomePolicy] {
+        &self.outcome_policies
+    }
+
+    pub fn history_path_policies(&self) -> &[HistoryPathPolicy] {
+        &self.history_path_policies
+    }
+
+    pub fn call_path_policies(&self) -> &[CallPathPolicy] {
+        &self.call_path_policies
+    }
+
+    pub fn effect_result_policies(&self) -> &[EffectResultPolicy] {
+        &self.effect_result_policies
     }
 }
 
@@ -380,33 +655,106 @@ fn validate_policy(
     Ok(())
 }
 
+fn validate_allow_or_forbid_policy(
+    name: &str,
+    subjects: &[String],
+    forbidden: &[String],
+    allowed: &[String],
+    seen: &mut BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    let has_rule = !forbidden.is_empty() || !allowed.is_empty();
+    let any_blank = subjects
+        .iter()
+        .chain(forbidden)
+        .chain(allowed)
+        .any(|part| part.trim().is_empty());
+    if name.trim().is_empty()
+        || subjects.is_empty()
+        || !has_rule
+        || any_blank
+        || !seen.insert(name.to_string())
+    {
+        return Err(Diagnostic::new(
+            "invalid-policy",
+            format!(
+                "policy {name:?} needs a unique nonempty name, subjects, and forbidden or allowed lists"
+            ),
+            Some("deeplint.toml".into()),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_policies(config: &Config) -> Result<(), Diagnostic> {
     let mut names = BTreeSet::new();
+    validate_boundary_policies(config, &mut names)?;
+    validate_behavioral_policies(config, &mut names)
+}
+
+fn validate_boundary_policies(
+    config: &Config,
+    names: &mut BTreeSet<String>,
+) -> Result<(), Diagnostic> {
     for policy in &config.crate_policies {
-        validate_policy(
+        validate_allow_or_forbid_policy(
             &policy.name,
             &policy.packages,
             &policy.forbidden,
-            &mut names,
+            &policy.allowed,
+            names,
         )?;
+    }
+    for policy in &config.transitive_crate_policies {
+        validate_policy(&policy.name, &policy.packages, &policy.forbidden, names)?;
     }
     for policy in &config.module_policies {
-        validate_policy(&policy.name, &policy.modules, &policy.forbidden, &mut names)?;
-    }
-    for policy in &config.hot_path_policies {
-        validate_policy(
+        validate_allow_or_forbid_policy(
             &policy.name,
-            &policy.functions,
-            &policy.collections,
-            &mut names,
+            &policy.modules,
+            &policy.forbidden,
+            &policy.allowed,
+            names,
         )?;
+    }
+    for policy in &config.type_boundary_policies {
+        validate_policy(&policy.name, &policy.modules, &policy.forbidden, names)?;
+    }
+    for policy in &config.facade_policies {
+        let blank_prefix = policy
+            .internal_prefixes
+            .iter()
+            .any(|part| part.trim().is_empty());
+        if policy.name.trim().is_empty()
+            || policy.facade.trim().is_empty()
+            || blank_prefix
+            || !names.insert(policy.name.clone())
+        {
+            return Err(Diagnostic::new(
+                "invalid-policy",
+                format!(
+                    "facade policy {:?} needs a unique nonempty name and facade",
+                    policy.name
+                ),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_behavioral_policies(
+    config: &Config,
+    names: &mut BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    for policy in &config.hot_path_policies {
+        validate_policy(&policy.name, &policy.functions, &policy.collections, names)?;
     }
     for policy in &config.outcome_policies {
         validate_policy(
             &policy.name,
             &policy.functions,
             &policy.outcome_fields,
-            &mut names,
+            names,
         )?;
         if policy.receipt_fields.is_empty()
             || policy
@@ -422,7 +770,26 @@ fn validate_policies(config: &Config) -> Result<(), Diagnostic> {
         }
     }
     for policy in &config.history_path_policies {
-        validate_policy(&policy.name, &policy.requests, &policy.scanners, &mut names)?;
+        validate_policy(&policy.name, &policy.requests, &policy.scanners, names)?;
+    }
+    for policy in &config.call_path_policies {
+        validate_policy(&policy.name, &policy.from, &policy.to, names)?;
+    }
+    for policy in &config.effect_result_policies {
+        if policy.name.trim().is_empty()
+            || policy.callees.is_empty()
+            || policy.callees.iter().any(|c| c.trim().is_empty())
+            || !names.insert(policy.name.clone())
+        {
+            return Err(Diagnostic::new(
+                "invalid-policy",
+                format!(
+                    "effect result policy {:?} needs a unique nonempty name and callees",
+                    policy.name
+                ),
+                Some("deeplint.toml".into()),
+            ));
+        }
     }
     Ok(())
 }
@@ -436,6 +803,20 @@ fn validate_review(review: &Review) -> Result<(), Diagnostic> {
                 Some("deeplint.toml".into()),
             ));
         }
+    }
+    if review.module_hub_fan_in == Some(0) || review.module_hub_fan_out == Some(0) {
+        return Err(Diagnostic::new(
+            "invalid-review-threshold",
+            "module_hub_fan_in and module_hub_fan_out must be positive integers",
+            Some("deeplint.toml".into()),
+        ));
+    }
+    if review.kitchen_sink_trait_methods == Some(0) {
+        return Err(Diagnostic::new(
+            "invalid-review-threshold",
+            "kitchen_sink_trait_methods must be a positive integer",
+            Some("deeplint.toml".into()),
+        ));
     }
     Ok(())
 }

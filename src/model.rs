@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +36,22 @@ pub struct Context {
     pub default_features: bool,
     pub packages: Vec<String>,
     pub target_kinds: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Coupling {
+    pub fan_in: usize,
+    pub fan_out: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StructureSnapshot {
+    pub crate_dependencies: BTreeSet<String>,
+    pub module_edges: BTreeSet<String>,
+    pub module_coupling: BTreeMap<String, Coupling>,
+    pub unsafe_sites: usize,
+    pub allow_attributes: usize,
+    pub module_pub_items: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -89,6 +106,7 @@ pub struct Module {
     pub name: String,
     pub target: String,
     pub path: PathBuf,
+    pub site: Site,
     pub selected: bool,
 }
 
@@ -107,23 +125,128 @@ pub struct Import {
 #[derive(Clone)]
 pub struct Function {
     pub name: String,
+    pub module: String,
+    pub target: String,
     pub site: Site,
     pub end_line: usize,
     pub is_public: bool,
     pub is_library: bool,
     pub is_test: bool,
+    pub is_async: bool,
     pub params: Vec<String>,
+    pub param_types: Vec<String>,
+    pub return_type_paths: Vec<String>,
     pub body: syn::Block,
     pub output: syn::ReturnType,
     pub selected: bool,
 }
 
 #[derive(Clone, Debug)]
+pub struct PubField {
+    pub name: String,
+    pub type_paths: Vec<String>,
+    pub site: Site,
+}
+
+#[derive(Clone, Debug)]
 pub struct StructFact {
     pub name: String,
+    pub target: String,
     pub site: Site,
+    pub is_public: bool,
+    pub is_test: bool,
     pub status_field: Option<String>,
     pub option_fields: Vec<String>,
+    pub pub_fields: Vec<PubField>,
     pub module: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatorFact {
+    pub struct_name: String,
+    pub module: String,
+    pub method_name: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicItemFact {
+    pub name: String,
+    pub module: String,
+    pub target: String,
+    pub kind: &'static str,
+    pub site: Site,
+    pub is_library: bool,
+    pub is_test: bool,
+    pub is_ffi: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitFact {
+    pub name: String,
+    pub module: String,
+    pub site: Site,
+    pub required_methods: Vec<String>,
+    pub total_methods: usize,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnsafeFact {
+    pub owner: String,
+    pub module: String,
+    pub kind: &'static str,
+    pub site: Site,
+    pub has_safety_comment: bool,
+    pub is_test: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AllowAttrFact {
+    pub module: String,
+    pub site: Site,
+    pub is_test: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FeatureCfgFact {
+    pub package: String,
+    pub module: String,
+    pub feature: String,
+    pub negated: bool,
+    pub site: Site,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExclusiveFeatureGuard {
+    pub module: String,
+    pub features: Vec<String>,
+    pub site: Site,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AmbientStaticFact {
+    pub owner: String,
+    pub module: String,
+    pub kind: String,
+    pub site: Site,
+    pub is_library: bool,
+    pub is_test: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TestHazardFact {
+    pub owner: String,
+    pub module: String,
+    pub hazard_kind: &'static str,
+    pub detail: String,
+    pub site: Site,
     pub selected: bool,
 }

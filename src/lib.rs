@@ -4,4 +4,7 @@ pub mod compare;
 pub mod config;
 pub mod model;
 pub mod rules;
+pub(crate) mod rules_common;
+pub(crate) mod rules_extended;
 pub mod source;
+pub(crate) mod source_facts;

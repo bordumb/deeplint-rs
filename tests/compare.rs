@@ -193,3 +193,63 @@ fn split_test_reports_count_maximum_and_cumulative_flagged_lines() {
     assert_eq!(size["base_cumulative_flagged_function_lines"], 3000);
     assert_eq!(size["candidate_cumulative_flagged_function_lines"], 3200);
 }
+
+fn write_structured_report(dir: &TempDir, name: &str, structure: Value) -> String {
+    let context = json!({"target":"aarch64-apple-darwin","features":[],"default_features":true,"packages":["fixture"],"target_kinds":["lib"]});
+    let path = dir.path().join(name);
+    let summary = json!({"schema_version":1,"type":"summary","status":"complete","errors":0,"advisories":0,"diagnostics":0,"context":context,"structure":structure});
+    fs::write(&path, format!("{summary}\n")).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+#[test]
+fn compare_emits_structural_deltas_when_snapshots_present() {
+    let dir = TempDir::new().unwrap();
+    let base = write_structured_report(
+        &dir,
+        "base.ndjson",
+        json!({
+            "crate_dependencies": ["fixture->serde(normal)"],
+            "module_edges": ["lib|fixture::a->fixture::b"],
+            "module_coupling": {"fixture::a": {"fan_in": 0, "fan_out": 1}, "fixture::b": {"fan_in": 1, "fan_out": 0}},
+            "unsafe_sites": 0,
+            "allow_attributes": 1,
+            "module_pub_items": {"fixture::a": 2}
+        }),
+    );
+    let cand = write_structured_report(
+        &dir,
+        "cand.ndjson",
+        json!({
+            "crate_dependencies": ["fixture->serde(normal)", "fixture->reqwest(normal)"],
+            "module_edges": ["lib|fixture::a->fixture::b", "lib|fixture::a->fixture::c"],
+            "module_coupling": {"fixture::a": {"fan_in": 0, "fan_out": 2}, "fixture::b": {"fan_in": 1, "fan_out": 0}, "fixture::c": {"fan_in": 1, "fan_out": 0}},
+            "unsafe_sites": 2,
+            "allow_attributes": 3,
+            "module_pub_items": {"fixture::a": 5}
+        }),
+    );
+    let (exit, records) = compare(&base, &cand, &[]);
+    assert_eq!(exit, 0);
+    let structure = records
+        .iter()
+        .find(|r| r["type"] == "comparison-structure")
+        .expect("comparison-structure record");
+    assert_eq!(
+        structure["added_crate_dependencies"],
+        json!(["fixture->reqwest(normal)"])
+    );
+    assert_eq!(
+        structure["added_module_edges"],
+        json!(["lib|fixture::a->fixture::c"])
+    );
+    assert_eq!(structure["base_unsafe_sites"], 0);
+    assert_eq!(structure["candidate_unsafe_sites"], 2);
+    assert_eq!(structure["base_allow_attributes"], 1);
+    assert_eq!(structure["candidate_allow_attributes"], 3);
+    assert_eq!(
+        structure["coupling_changes"]["fixture::a"]["candidate_fan_out"],
+        2
+    );
+    assert_eq!(structure["pub_item_changes"]["fixture::a"]["candidate"], 5);
+}

@@ -1,5 +1,10 @@
 use crate::config::Config;
-use crate::model::{Context, Finding, Function, Import, Severity, Site};
+use crate::model::{Context, Finding, Function, Import, StructureSnapshot};
+use crate::rules_common::{
+    Edge, FunctionMap, ImportScopes, emit, module_display, module_target, prefix, resolve_path,
+    resolved_call, span_site, unique_functions,
+};
+use crate::rules_extended;
 use crate::source::Inventory;
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -9,6 +14,14 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 pub fn evaluate(inv: &Inventory, config: &Config, context: &Context) -> Vec<Finding> {
+    evaluate_with_structure(inv, config, context).0
+}
+
+pub fn evaluate_with_structure(
+    inv: &Inventory,
+    config: &Config,
+    context: &Context,
+) -> (Vec<Finding>, StructureSnapshot) {
     let mut findings = Vec::new();
     crate_dependencies(inv, config, context, &mut findings);
     let edges = imports(inv, config, context, &mut findings);
@@ -17,8 +30,10 @@ pub fn evaluate(inv: &Inventory, config: &Config, context: &Context) -> Vec<Find
         function_rules(function, inv, config, context, &mut findings);
     }
     lifecycle(inv, config, context, &mut findings);
-    history_paths(inv, config, context, &mut findings);
+    history_and_call_paths(inv, config, context, &mut findings);
     similarity(inv, config, context, &mut findings);
+    rules_extended::evaluate_extended(inv, &edges, config, context, &mut findings);
+    let structure = rules_extended::build_structure_snapshot(inv, &edges);
     findings.sort_by(|a, b| {
         (&a.path, a.line, a.column, a.rule, &a.message)
             .cmp(&(&b.path, b.line, b.column, b.rule, &b.message))
@@ -33,41 +48,7 @@ pub fn evaluate(inv: &Inventory, config: &Config, context: &Context) -> Vec<Find
             && a.message == b.message
             && a.evidence == b.evidence
     });
-    findings
-}
-
-fn emit(
-    out: &mut Vec<Finding>,
-    config: &Config,
-    context: &Context,
-    rule: &'static str,
-    site: &Site,
-    message: String,
-    mut evidence: Value,
-) {
-    let severity = config.severity(rule);
-    if severity == Severity::Off || config.ignored(rule, &site.path) {
-        return;
-    }
-    evidence["context"] = json!(context);
-    out.push(Finding {
-        schema_version: 1,
-        record_type: "finding",
-        rule,
-        severity: severity.as_str(),
-        path: site.path.clone(),
-        line: site.line,
-        column: site.column,
-        message,
-        evidence,
-    });
-}
-
-fn prefix(prefix: &str, name: &str, separator: &str) -> bool {
-    name == prefix
-        || name
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with(separator))
+    (findings, structure)
 }
 
 fn crate_dependencies(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
@@ -87,29 +68,37 @@ fn check_crate_dependency(
 ) {
     let Some(site) = &dep.site else { return };
     for policy in &config.crate_policies {
-        if !policy.packages.contains(&package.name) || !policy.forbidden.contains(&dep.name) {
+        if !policy.packages.contains(&package.name) {
             continue;
         }
-        emit(
-            out,
-            config,
-            context,
-            "forbidden-crate-dependency",
-            site,
-            format!(
-                "{} declares {} under policy {}. Investigate whether the dependency can move behind an adapter; retain it if this package owns the integration.",
-                package.name, dep.name, policy.name
-            ),
-            json!({"policy":policy.name,"package":package.name,"dependency":dep.name,"rename":dep.rename,"kind":dep.kind,"optional":dep.optional,"target":dep.target}),
-        );
+        if policy.forbidden.contains(&dep.name) {
+            emit(
+                out,
+                config,
+                context,
+                "forbidden-crate-dependency",
+                site,
+                format!(
+                    "{} declares {} under policy {}. Investigate whether the dependency can move behind an adapter; retain it if this package owns the integration.",
+                    package.name, dep.name, policy.name
+                ),
+                json!({"policy":policy.name,"package":package.name,"dependency":dep.name,"rename":dep.rename,"kind":dep.kind,"optional":dep.optional,"target":dep.target}),
+            );
+        } else if !policy.allowed.is_empty() && !policy.allowed.contains(&dep.name) {
+            emit(
+                out,
+                config,
+                context,
+                "forbidden-crate-dependency",
+                site,
+                format!(
+                    "{} declares {} which is not in the allowed list for policy {}. Move the dependency behind an allowed boundary or update the policy if this layer owns it.",
+                    package.name, dep.name, policy.name
+                ),
+                json!({"policy":policy.name,"mode":"allowed","allowed":policy.allowed,"package":package.name,"dependency":dep.name,"rename":dep.rename,"kind":dep.kind,"optional":dep.optional,"target":dep.target}),
+            );
+        }
     }
-}
-
-#[derive(Clone)]
-struct Edge {
-    from: String,
-    to: String,
-    site: Site,
 }
 
 type AliasMap = BTreeMap<(String, String, String), Vec<String>>;
@@ -141,7 +130,7 @@ fn public_reexports(inv: &Inventory) -> ReexportMap {
     reexports
 }
 
-fn resolved_import_path(import: &Import, aliases: &AliasMap, reexports: &ReexportMap) -> String {
+fn alias_resolved_path(import: &Import, aliases: &AliasMap) -> String {
     let mut path = resolve_path(&import.from, &import.raw);
     if let Some((head, tail)) = path.split_once("::") {
         if let Some(destinations) =
@@ -156,6 +145,11 @@ fn resolved_import_path(import: &Import, aliases: &AliasMap, reexports: &Reexpor
     {
         path = destinations[0].clone();
     }
+    path
+}
+
+fn resolved_import_path(import: &Import, aliases: &AliasMap, reexports: &ReexportMap) -> String {
+    let mut path = alias_resolved_path(import, aliases);
     let mut seen = BTreeSet::new();
     while seen.insert(path.clone()) {
         let replacement = reexports
@@ -188,24 +182,90 @@ fn check_module_policies(
             .modules
             .iter()
             .any(|module| prefix(module, &import.from, "::"))
-            || !policy
-                .forbidden
+        {
+            continue;
+        }
+        if policy
+            .forbidden
+            .iter()
+            .any(|module| prefix(module, destination, "::"))
+        {
+            emit(
+                out,
+                config,
+                context,
+                "forbidden-module-use",
+                &import.site,
+                format!(
+                    "{} imports {} under policy {}. Investigate moving the use behind the intended boundary; retain it if this module owns the adapter.",
+                    import.from, destination, policy.name
+                ),
+                json!({"policy":policy.name,"from_module":import.from,"to_module":destination,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
+            );
+        } else if !policy.allowed.is_empty()
+            && destination != import.from
+            && !policy
+                .allowed
                 .iter()
                 .any(|module| prefix(module, destination, "::"))
         {
+            emit(
+                out,
+                config,
+                context,
+                "forbidden-module-use",
+                &import.site,
+                format!(
+                    "{} imports {} which is outside allowed modules for policy {}. Route through an allowed layer or update the policy if this module owns the dependency.",
+                    import.from, destination, policy.name
+                ),
+                json!({"policy":policy.name,"mode":"allowed","allowed":policy.allowed,"from_module":import.from,"to_module":destination,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
+            );
+        }
+    }
+}
+
+fn check_facade_policies(
+    import: &Import,
+    pre_reexport_path: &str,
+    names: &BTreeSet<&str>,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    let Some(written_dest) = names
+        .iter()
+        .filter(|name| prefix(name, pre_reexport_path, "::"))
+        .max_by_key(|name| name.len())
+    else {
+        return;
+    };
+    for policy in &config.facade_policies {
+        if prefix(&policy.facade, &import.from, "::") {
+            continue;
+        }
+        let bypasses = if policy.internal_prefixes.is_empty() {
+            *written_dest != policy.facade && prefix(&policy.facade, written_dest, "::")
+        } else {
+            policy
+                .internal_prefixes
+                .iter()
+                .any(|internal| prefix(internal, written_dest, "::"))
+        };
+        if !bypasses {
             continue;
         }
         emit(
             out,
             config,
             context,
-            "forbidden-module-use",
+            "facade-boundary-bypass",
             &import.site,
             format!(
-                "{} imports {} under policy {}. Investigate moving the use behind the intended boundary; retain it if this module owns the adapter.",
-                import.from, destination, policy.name
+                "{} imports internal module {} directly, bypassing facade {} under policy {}. Import through the facade instead; re-export the item at the facade if it belongs to the contract.",
+                import.from, written_dest, policy.facade, policy.name
             ),
-            json!({"policy":policy.name,"from_module":import.from,"to_module":destination,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
+            json!({"policy":policy.name,"facade":policy.facade,"from_module":import.from,"to_module":written_dest,"target":import.target,"raw_path":import.raw}),
         );
     }
 }
@@ -230,6 +290,7 @@ fn imports(
         let Some(names) = modules.get(import.target.as_str()) else {
             continue;
         };
+        let pre_reexport = alias_resolved_path(import, &aliases);
         let path = resolved_import_path(import, &aliases, &reexports);
         if !names.contains(path.as_str())
             && !inv.symbols.contains(&(import.target.clone(), path.clone()))
@@ -244,6 +305,7 @@ fn imports(
             continue;
         };
         check_module_policies(import, destination, config, context, out);
+        check_facade_policies(import, &pre_reexport, names, config, context, out);
         if *destination != import.from {
             edges.push(Edge {
                 from: format!("{}|{}", import.target, import.from),
@@ -253,25 +315,6 @@ fn imports(
         }
     }
     edges
-}
-
-fn resolve_path(from: &str, raw: &str) -> String {
-    let mut parts: Vec<&str> = from.split("::").collect();
-    let mut path = raw;
-    if let Some(rest) = path.strip_prefix("crate::") {
-        return format!("{}::{rest}", parts[0]);
-    }
-    if let Some(rest) = path.strip_prefix("self::") {
-        return format!("{from}::{rest}");
-    }
-    while let Some(rest) = path.strip_prefix("super::") {
-        parts.pop();
-        path = rest;
-    }
-    if path != raw {
-        return format!("{}::{path}", parts.join("::"));
-    }
-    path.to_string()
 }
 
 fn cycles(edges: &[Edge], config: &Config, context: &Context, out: &mut Vec<Finding>) {
@@ -360,15 +403,6 @@ fn emit_cycle(
         ),
         json!({"members":names,"target":module_target(start),"edges":evidence}),
     );
-}
-
-fn module_display(identity: &str) -> &str {
-    identity
-        .split_once('|')
-        .map_or(identity, |(_, module)| module)
-}
-fn module_target(identity: &str) -> &str {
-    identity.split_once('|').map_or("", |(target, _)| target)
 }
 
 fn reachable(start: &str, neighbors: impl Fn(&str) -> Vec<String>) -> BTreeSet<String> {
@@ -667,27 +701,14 @@ impl<'ast> Visit<'ast> for Calls {
     fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
 }
 
-type FunctionMap<'a> = BTreeMap<&'a str, &'a Function>;
-type CallGraph<'a> = BTreeMap<&'a str, Vec<(String, Site)>>;
-
-fn unique_functions(inv: &Inventory) -> FunctionMap<'_> {
-    let mut occurrences = BTreeMap::new();
-    for function in inv.functions.iter().filter(|function| function.selected) {
-        *occurrences.entry(function.name.as_str()).or_insert(0usize) += 1;
-    }
-    inv.functions
-        .iter()
-        .filter(|function| function.selected && occurrences.get(function.name.as_str()) == Some(&1))
-        .map(|function| (function.name.as_str(), function))
-        .collect()
-}
+type CallGraph<'a> = BTreeMap<&'a str, Vec<(String, crate::model::Site)>>;
 
 fn call_edges(
     function: &Function,
     inv: &Inventory,
     functions: &FunctionMap<'_>,
     imports: &ImportScopes,
-) -> Vec<(String, Site)> {
+) -> Vec<(String, crate::model::Site)> {
     let mut calls = Calls::default();
     calls.visit_block(&function.body);
     let module = inv
@@ -736,11 +757,11 @@ fn shortest_scanner_path(
     request: &str,
     scanners: &[String],
     graph: &CallGraph<'_>,
-) -> Option<(Vec<String>, Vec<Site>)> {
+) -> Option<(Vec<String>, Vec<crate::model::Site>)> {
     let mut queue = VecDeque::from([(
         request.to_string(),
         vec![request.to_string()],
-        Vec::<Site>::new(),
+        Vec::<crate::model::Site>::new(),
     )]);
     let mut seen = BTreeSet::new();
     while let Some((current, path, sites)) = queue.pop_front() {
@@ -764,20 +785,41 @@ fn shortest_scanner_path(
     None
 }
 
-fn history_paths(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+fn history_and_call_paths(
+    inv: &Inventory,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    if config.history_path_policies.is_empty() && config.call_path_policies.is_empty() {
+        return;
+    }
     let imports = ImportScopes::new(inv);
     let functions = unique_functions(inv);
     let graph = history_graph(inv, &functions, &imports);
+    emit_history_paths(&functions, &graph, config, context, out);
+    emit_call_paths(&functions, &graph, config, context, out);
+}
+
+fn emit_history_paths(
+    functions: &FunctionMap<'_>,
+    graph: &CallGraph<'_>,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
     for policy in &config.history_path_policies {
         for request in &policy.requests {
             let Some(function) = functions.get(request.as_str()) else {
                 continue;
             };
-            let Some((path, sites)) = shortest_scanner_path(request, &policy.scanners, &graph)
+            let Some((path, sites)) = shortest_scanner_path(request, &policy.scanners, graph)
             else {
                 continue;
             };
-            let scanner = path.last().expect("scanner path is nonempty");
+            let Some(scanner) = path.last() else {
+                continue;
+            };
             let site = sites
                 .first()
                 .cloned()
@@ -798,141 +840,45 @@ fn history_paths(inv: &Inventory, config: &Config, context: &Context, out: &mut 
     }
 }
 
-#[derive(Default)]
-struct ImportScopes {
-    named: BTreeMap<(String, String), BTreeSet<String>>,
-    globs: BTreeMap<String, BTreeSet<String>>,
-    modules: BTreeSet<String>,
-}
-
-impl ImportScopes {
-    fn new(inv: &Inventory) -> Self {
-        let mut scopes = Self {
-            modules: inv
-                .modules
-                .iter()
-                .map(|module| module.name.clone())
-                .collect(),
-            ..Self::default()
-        };
-        for import in inv.imports.iter().filter(|item| item.module_level) {
-            if let Some(namespace) = import.raw.strip_suffix("::*") {
-                scopes
-                    .globs
-                    .entry(import.from.clone())
-                    .or_default()
-                    .insert(absolute_import(&import.from, namespace));
-            } else if let Some(alias) = &import.alias {
-                scopes
-                    .named
-                    .entry((import.from.clone(), alias.clone()))
-                    .or_default()
-                    .insert(absolute_import(&import.from, &import.raw));
-            }
-        }
-        scopes
-    }
-}
-
-fn absolute_import(from: &str, raw: &str) -> String {
-    let parts: Vec<&str> = from.split("::").collect();
-    if raw == "crate" {
-        parts[0].to_string()
-    } else if raw == "self" {
-        from.to_string()
-    } else if raw == "super" {
-        parts[..parts.len().saturating_sub(1)].join("::")
-    } else if let Some(rest) = raw.strip_prefix("crate::") {
-        format!("{}::{rest}", parts[0])
-    } else if let Some(rest) = raw.strip_prefix("self::") {
-        format!("{from}::{rest}")
-    } else {
-        let mut level = parts.len();
-        let mut rest = raw;
-        while let Some(next) = rest.strip_prefix("super::") {
-            level = level.saturating_sub(1);
-            rest = next;
-        }
-        format!("{}::{rest}", parts[..level].join("::"))
-    }
-}
-
-fn resolved_call(
-    module: &str,
-    raw: &str,
-    functions: &BTreeMap<&str, &Function>,
-    imports: &ImportScopes,
-) -> Option<String> {
-    let parts: Vec<&str> = module.split("::").collect();
-    let path = if let Some(rest) = raw.strip_prefix("crate::") {
-        format!("{}::{rest}", parts.first()?)
-    } else if raw.starts_with("self::") || raw.starts_with("super::") {
-        absolute_import(module, raw)
-    } else if raw.starts_with(&format!("{}::", parts.first()?)) {
-        raw.to_string()
-    } else {
-        format!("{module}::{raw}")
-    };
-    let mut seen = BTreeSet::new();
-    let mut matches = BTreeSet::new();
-    resolve_imported_path(&path, functions, imports, &mut seen, &mut matches);
-    (matches.len() == 1)
-        .then(|| matches.into_iter().next())
-        .flatten()
-}
-
-fn resolve_imported_path(
-    path: &str,
-    functions: &BTreeMap<&str, &Function>,
-    imports: &ImportScopes,
-    seen: &mut BTreeSet<String>,
-    matches: &mut BTreeSet<String>,
+fn emit_call_paths(
+    functions: &FunctionMap<'_>,
+    graph: &CallGraph<'_>,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
 ) {
-    if seen.len() >= 256 || path.len() > 1024 {
-        return;
-    }
-    if !seen.insert(path.to_string()) {
-        return;
-    }
-    if functions.contains_key(path) {
-        matches.insert(path.to_string());
-    }
-    let mut prefix_path = path;
-    loop {
-        let suffix = &path[prefix_path.len()..];
-        let direct_child = suffix
-            .strip_prefix("::")
-            .and_then(|rest| rest.split("::").next())
-            .is_some_and(|child| imports.modules.contains(&format!("{prefix_path}::{child}")));
-        if !direct_child && let Some(globs) = imports.globs.get(prefix_path) {
-            for destination in globs {
-                resolve_imported_path(
-                    &format!("{destination}{suffix}"),
-                    functions,
-                    imports,
-                    seen,
-                    matches,
-                );
-            }
+    for policy in &config.call_path_policies {
+        for source_fn in &policy.from {
+            let Some(function) = functions.get(source_fn.as_str()) else {
+                continue;
+            };
+            let Some((path, sites)) = shortest_scanner_path(source_fn, &policy.to, graph) else {
+                continue;
+            };
+            let Some(target_fn) = path.last() else {
+                continue;
+            };
+            let site = sites
+                .first()
+                .cloned()
+                .unwrap_or_else(|| function.site.clone());
+            let reason = policy
+                .reason
+                .as_deref()
+                .unwrap_or("configured call-path policy");
+            emit(
+                out,
+                config,
+                context,
+                "forbidden-call-path",
+                &site,
+                format!(
+                    "{} reaches restricted target {} under policy {} ({}). Break the call chain via a boundary adapter or offload work; retain if this path is intentional.",
+                    source_fn, target_fn, policy.name, reason
+                ),
+                json!({"policy":policy.name,"owner":source_fn,"target_function":target_fn,"call_path":path,"call_sites":sites.iter().map(|site| json!({"path":site.path,"line":site.line,"column":site.column})).collect::<Vec<_>>(),"reason":policy.reason}),
+            );
         }
-        let Some((namespace, name)) = prefix_path.rsplit_once("::") else {
-            break;
-        };
-        if let Some(destinations) = imports
-            .named
-            .get(&(namespace.to_string(), name.to_string()))
-        {
-            for destination in destinations {
-                resolve_imported_path(
-                    &format!("{destination}{suffix}"),
-                    functions,
-                    imports,
-                    seen,
-                    matches,
-                );
-            }
-        }
-        prefix_path = namespace;
     }
 }
 
@@ -998,14 +944,6 @@ fn resolved_callee(f: &Function, call: &syn::ExprCall, inv: &Inventory) -> Optio
     };
     (candidate != f.name && inv.functions.iter().any(|other| other.name == candidate))
         .then_some(candidate)
-}
-
-fn span_site(function: &Function, span: proc_macro2::Span) -> Site {
-    Site {
-        path: function.site.path.clone(),
-        line: span.start().line,
-        column: span.start().column + 1,
-    }
 }
 
 fn returns_string_result(output: &syn::ReturnType) -> bool {

@@ -1,9 +1,14 @@
-use crate::model::{Diagnostic, Function, Import, Module, Site, StructFact};
+use crate::model::{
+    AllowAttrFact, AmbientStaticFact, Diagnostic, ExclusiveFeatureGuard, FeatureCfgFact, Function,
+    Import, Module, PublicItemFact, Site, StructFact, TestHazardFact, TraitFact, UnsafeFact,
+    ValidatorFact,
+};
+use crate::source_facts as facts;
 use proc_macro2::Span;
 use quote::ToTokens;
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::parse::Parser;
 use syn::spanned::Spanned;
@@ -16,15 +21,31 @@ pub struct Inventory {
     pub imports: Vec<Import>,
     pub functions: Vec<Function>,
     pub structs: Vec<StructFact>,
+    pub validators: Vec<ValidatorFact>,
+    pub public_items: Vec<PublicItemFact>,
+    pub traits: Vec<TraitFact>,
+    pub unsafe_sites: Vec<UnsafeFact>,
+    pub allow_attrs: Vec<AllowAttrFact>,
+    pub feature_cfgs: Vec<FeatureCfgFact>,
+    pub exclusive_feature_guards: Vec<ExclusiveFeatureGuard>,
+    pub ambient_statics: Vec<AmbientStaticFact>,
+    pub test_hazards: Vec<TestHazardFact>,
     pub diagnostics: Vec<Diagnostic>,
     pub packages: Vec<Package>,
+    pub package_names: BTreeMap<String, String>,
+    pub resolved_deps: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    pub workspace_dependencies: BTreeSet<String>,
     pub target_kinds: BTreeSet<String>,
 }
 
 #[derive(Clone)]
 pub struct Package {
+    pub id: String,
     pub name: String,
+    pub manifest_path: String,
     pub dependencies: Vec<Dependency>,
+    pub declared_features: BTreeSet<String>,
+    pub workspace_inherited_deps: BTreeSet<String>,
     pub selected: bool,
 }
 
@@ -33,6 +54,8 @@ pub struct Dependency {
     pub name: String,
     pub rename: Option<String>,
     pub kind: String,
+    pub req: String,
+    pub uses_default_features: bool,
     pub optional: bool,
     pub target: Option<String>,
     pub site: Option<Site>,
@@ -40,6 +63,7 @@ pub struct Dependency {
 
 struct ScanTarget {
     path: PathBuf,
+    package_name: String,
     name: String,
     key: String,
     is_library: bool,
@@ -93,14 +117,12 @@ pub fn scan(
     jobs: usize,
     target_triple: &str,
 ) -> Inventory {
-    let mut inventory = Inventory::default();
-    let members: BTreeSet<&str> = metadata
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+    let mut inventory = Inventory {
+        workspace_dependencies: facts::workspace_root_dependencies(root),
+        ..Inventory::default()
+    };
+    collect_resolved_graph(metadata, &mut inventory);
+    let members = workspace_member_ids(metadata);
     let discovery = Discovery {
         root,
         metadata,
@@ -115,10 +137,9 @@ pub fn scan(
         .into_iter()
         .flatten()
     {
-        let Some(id) = package.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if members.contains(id) {
+        if let Some(id) = package.get("id").and_then(Value::as_str)
+            && members.contains(id)
+        {
             register_package(
                 &discovery,
                 package,
@@ -141,6 +162,16 @@ pub fn scan(
         );
     }
     inventory
+}
+
+fn workspace_member_ids(metadata: &Value) -> BTreeSet<&str> {
+    metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 struct Discovery<'a> {
@@ -173,9 +204,20 @@ fn register_package(
         &resolved
     };
     let dependencies = dependency_facts(discovery.root, manifest_path, package, content.as_deref());
+    let declared_features = declared_features(package, &dependencies);
+    let workspace_inherited_deps = facts::workspace_inherited_deps(content.as_deref());
+    let rel_manifest = manifest_path
+        .strip_prefix(discovery.root)
+        .unwrap_or(manifest_path)
+        .to_string_lossy()
+        .replace('\\', "/");
     inventory.packages.push(Package {
+        id: id.to_string(),
         name: name.to_string(),
+        manifest_path: rel_manifest,
         dependencies,
+        declared_features,
+        workspace_inherited_deps,
         selected: discovery.selections.is_empty()
             || discovery.selections.iter().any(|selection| {
                 let directory = manifest_path.parent().unwrap_or(discovery.root);
@@ -183,7 +225,7 @@ fn register_package(
             }),
     });
     register_targets(
-        discovery, package, id, name, active, inventory, targets, visited,
+        discovery, package, name, active, inventory, targets, visited,
     );
 }
 
@@ -245,6 +287,15 @@ fn dependency_facts(
                     .and_then(Value::as_str)
                     .unwrap_or("normal")
                     .to_string(),
+                req: dependency
+                    .get("req")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*")
+                    .to_string(),
+                uses_default_features: dependency
+                    .get("uses_default_features")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 optional: dependency
                     .get("optional")
                     .and_then(Value::as_bool)
@@ -264,7 +315,6 @@ fn dependency_facts(
 fn register_targets(
     discovery: &Discovery<'_>,
     package: &Value,
-    id: &str,
     name: &str,
     active: &[String],
     inventory: &mut Inventory,
@@ -307,8 +357,9 @@ fn register_targets(
         }
         targets.push(ScanTarget {
             path,
+            package_name: name.to_string(),
             name: target_name.clone(),
-            key: format!("{id}:{}:{target_name}", kinds.join("+")),
+            key: format!("{name}:{}:{target_name}", kinds.join("+")),
             is_library: kinds
                 .iter()
                 .any(|kind| matches!(*kind, "lib" | "rlib" | "dylib" | "proc-macro")),
@@ -356,6 +407,7 @@ fn collect_target(
     scan_file(
         root,
         &target.path,
+        &target.package_name,
         &target.name,
         &target.key,
         target.is_library,
@@ -374,6 +426,17 @@ fn collect_target(
     inventory.imports.append(&mut local.imports);
     inventory.functions.append(&mut local.functions);
     inventory.structs.append(&mut local.structs);
+    inventory.validators.append(&mut local.validators);
+    inventory.public_items.append(&mut local.public_items);
+    inventory.traits.append(&mut local.traits);
+    inventory.unsafe_sites.append(&mut local.unsafe_sites);
+    inventory.allow_attrs.append(&mut local.allow_attrs);
+    inventory.feature_cfgs.append(&mut local.feature_cfgs);
+    inventory
+        .exclusive_feature_guards
+        .append(&mut local.exclusive_feature_guards);
+    inventory.ambient_statics.append(&mut local.ambient_statics);
+    inventory.test_hazards.append(&mut local.test_hazards);
     inventory.diagnostics.append(&mut local.diagnostics);
 }
 
@@ -413,10 +476,76 @@ fn manifest_site(root: &Path, path: &Path, content: &str, alias: &str) -> Option
     })
 }
 
+fn collect_resolved_graph(metadata: &Value, inventory: &mut Inventory) {
+    for package in metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(id), Some(name)) = (
+            package.get("id").and_then(Value::as_str),
+            package.get("name").and_then(Value::as_str),
+        ) {
+            inventory
+                .package_names
+                .insert(id.to_string(), name.to_string());
+        }
+    }
+    for node in metadata
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = node.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut deps = Vec::new();
+        for dep in node
+            .get("deps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(pkg) = dep.get("pkg").and_then(Value::as_str) else {
+                continue;
+            };
+            let kinds: Vec<String> = dep
+                .get("dep_kinds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|dk| {
+                    dk.get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("normal")
+                        .to_string()
+                })
+                .collect();
+            deps.push((pkg.to_string(), kinds));
+        }
+        inventory.resolved_deps.insert(id.to_string(), deps);
+    }
+}
+
+fn declared_features(package: &Value, dependencies: &[Dependency]) -> BTreeSet<String> {
+    let mut features = BTreeSet::new();
+    if let Some(table) = package.get("features").and_then(Value::as_object) {
+        features.extend(table.keys().cloned());
+    }
+    for dep in dependencies.iter().filter(|d| d.optional) {
+        features.insert(dep.rename.clone().unwrap_or_else(|| dep.name.clone()));
+    }
+    features
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_file(
     root: &Path,
     path: &Path,
+    package: &str,
     module: &str,
     target: &str,
     is_library: bool,
@@ -433,36 +562,44 @@ fn scan_file(
     if !stack.insert(path.to_path_buf()) {
         return;
     }
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
     inv.modules.push(Module {
         name: module.to_string(),
         target: target.to_string(),
         path: path.to_path_buf(),
+        site: Site {
+            path: rel_path,
+            line: 1,
+            column: 1,
+        },
         selected: selected_flag,
     });
-    let ast = match read_source_ast(root, path, preloaded, selected_flag, inv) {
-        Some(ast) => ast,
-        None => {
-            stack.remove(path);
-            return;
-        }
+    let Some((content, ast)) = read_source_ast(root, path, preloaded, selected_flag, inv) else {
+        stack.remove(path);
+        return;
     };
+    let lines: Vec<&str> = content.lines().collect();
     let module_dir = module_directory(path, is_root);
-    scan_items(
+    let scope = ScanScope {
         root,
         path,
-        &module_dir,
+        package,
+        module_dir: &module_dir,
         module,
         target,
         is_library,
         is_test,
-        selected_flag,
+        selected: selected_flag,
         selections,
         features,
         target_triple,
-        &ast.items,
-        inv,
-        stack,
-    );
+        lines: &lines,
+    };
+    scan_items_scoped(&scope, &ast.items, inv, stack);
     stack.remove(path);
 }
 
@@ -472,7 +609,7 @@ fn read_source_ast(
     preloaded: Option<std::io::Result<String>>,
     selected: bool,
     inventory: &mut Inventory,
-) -> Option<syn::File> {
+) -> Option<(String, syn::File)> {
     let relative = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -492,7 +629,7 @@ fn read_source_ast(
         }
     };
     match syn::parse_file(&content) {
-        Ok(ast) => Some(ast),
+        Ok(ast) => Some((content, ast)),
         Err(error) => {
             if selected {
                 inventory.diagnostics.push(Diagnostic::new(
@@ -510,6 +647,7 @@ fn read_source_ast(
 struct ScanScope<'a> {
     root: &'a Path,
     path: &'a Path,
+    package: &'a str,
     module_dir: &'a Path,
     module: &'a str,
     target: &'a str,
@@ -519,39 +657,7 @@ struct ScanScope<'a> {
     selections: &'a [PathBuf],
     features: &'a [String],
     target_triple: &'a str,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_items(
-    root: &Path,
-    path: &Path,
-    module_dir: &Path,
-    module: &str,
-    target: &str,
-    is_library: bool,
-    is_test: bool,
-    selected_flag: bool,
-    selections: &[PathBuf],
-    features: &[String],
-    target_triple: &str,
-    items: &[syn::Item],
-    inv: &mut Inventory,
-    stack: &mut BTreeSet<PathBuf>,
-) {
-    let scope = ScanScope {
-        root,
-        path,
-        module_dir,
-        module,
-        target,
-        is_library,
-        is_test,
-        selected: selected_flag,
-        selections,
-        features,
-        target_triple,
-    };
-    scan_items_scoped(&scope, items, inv, stack);
+    lines: &'a [&'a str],
 }
 
 fn active_source(
@@ -582,53 +688,223 @@ fn scan_items_scoped(
     inv: &mut Inventory,
     stack: &mut BTreeSet<PathBuf>,
 ) {
-    for item in items {
-        if !active_source(scope, item_attrs(item), item.span(), "item", inv) {
+    for (idx, item) in items.iter().enumerate() {
+        let attrs = item_attrs(item);
+        collect_item_cfg_facts(scope, item, attrs, inv);
+        if !scope.is_test && facts::has_cfg_test(attrs) {
+            facts::collect_test_hazards_items(
+                scope.root,
+                scope.path,
+                scope.module_dir,
+                scope.module,
+                &items[idx..=idx],
+                scope.selected,
+                &mut inv.test_hazards,
+            );
             continue;
         }
-        match item {
-            syn::Item::Mod(module) => scan_module(scope, module, inv, stack),
-            syn::Item::Use(import) => scan_use(scope, import, inv),
-            syn::Item::Fn(function_item) => {
-                let owner = scope.module.to_string();
-                inv.symbols.insert((
-                    scope.target.to_string(),
-                    format!("{owner}::{}", function_item.sig.ident),
-                ));
-                record_function(
-                    scope,
-                    &owner,
-                    &function_item.sig,
-                    &function_item.block,
-                    matches!(function_item.vis, syn::Visibility::Public(_)),
-                    inv,
-                );
-            }
-            syn::Item::Impl(implementation) => scan_impl(scope, implementation, inv),
-            syn::Item::Trait(trait_item) => scan_trait(scope, trait_item, inv),
-            syn::Item::Struct(struct_item) => scan_struct(scope, struct_item, inv),
-            syn::Item::Enum(item) => {
-                inv.symbols.insert((
-                    scope.target.to_string(),
-                    format!("{}::{}", scope.module, item.ident),
-                ));
-            }
-            syn::Item::Const(item) => {
-                inv.symbols.insert((
-                    scope.target.to_string(),
-                    format!("{}::{}", scope.module, item.ident),
-                ));
-            }
-            syn::Item::Type(item) => {
-                inv.symbols.insert((
-                    scope.target.to_string(),
-                    format!("{}::{}", scope.module, item.ident),
-                ));
-            }
-            syn::Item::Macro(item) => scan_macro(scope, item, inv),
-            _ => {}
+        if !active_source(scope, attrs, item.span(), "item", inv) {
+            continue;
         }
+        facts::collect_allow_attrs(
+            scope.root,
+            scope.path,
+            scope.module,
+            attrs,
+            scope.is_test,
+            scope.selected,
+            &mut inv.allow_attrs,
+        );
+        if scope.is_test {
+            facts::collect_test_hazards_items(
+                scope.root,
+                scope.path,
+                scope.module_dir,
+                scope.module,
+                &items[idx..=idx],
+                scope.selected,
+                &mut inv.test_hazards,
+            );
+        }
+        scan_active_item(scope, item, inv, stack);
     }
+}
+
+fn collect_item_cfg_facts(
+    scope: &ScanScope<'_>,
+    item: &syn::Item,
+    attrs: &[syn::Attribute],
+    inv: &mut Inventory,
+) {
+    facts::collect_feature_cfgs(
+        scope.root,
+        scope.path,
+        scope.package,
+        scope.module,
+        attrs,
+        scope.selected,
+        &mut inv.feature_cfgs,
+    );
+    if let syn::Item::Macro(mac) = item {
+        facts::collect_exclusive_compile_error(
+            scope.root,
+            scope.path,
+            scope.module,
+            mac,
+            scope.selected,
+            &mut inv.exclusive_feature_guards,
+        );
+    }
+}
+
+fn scan_active_item(
+    scope: &ScanScope<'_>,
+    item: &syn::Item,
+    inv: &mut Inventory,
+    stack: &mut BTreeSet<PathBuf>,
+) {
+    match item {
+        syn::Item::Mod(module) => scan_module(scope, module, inv, stack),
+        syn::Item::Use(import) => scan_use(scope, import, inv),
+        syn::Item::Fn(function_item) => scan_free_fn(scope, function_item, inv),
+        syn::Item::Impl(implementation) => scan_impl(scope, implementation, inv),
+        syn::Item::Trait(trait_item) => scan_trait(scope, trait_item, inv),
+        syn::Item::Struct(struct_item) => scan_struct(scope, struct_item, inv),
+        syn::Item::Enum(item) => {
+            register_named_item(
+                scope,
+                &item.vis,
+                &item.ident.to_string(),
+                "enum",
+                item.span(),
+                inv,
+            );
+        }
+        syn::Item::Const(item) => {
+            register_named_item(
+                scope,
+                &item.vis,
+                &item.ident.to_string(),
+                "const",
+                item.span(),
+                inv,
+            );
+        }
+        syn::Item::Type(item) => {
+            register_named_item(
+                scope,
+                &item.vis,
+                &item.ident.to_string(),
+                "type",
+                item.span(),
+                inv,
+            );
+        }
+        syn::Item::Static(item) => scan_static_item(scope, item, inv),
+        syn::Item::Macro(item) => scan_macro(scope, item, inv),
+        _ => {}
+    }
+}
+
+fn register_named_item(
+    scope: &ScanScope<'_>,
+    vis: &syn::Visibility,
+    ident: &str,
+    kind: &'static str,
+    span: Span,
+    inv: &mut Inventory,
+) {
+    inv.symbols.insert((
+        scope.target.to_string(),
+        format!("{}::{ident}", scope.module),
+    ));
+    record_pub_if_public(scope, vis, ident, kind, span, false, inv);
+}
+
+fn scan_static_item(scope: &ScanScope<'_>, item: &syn::ItemStatic, inv: &mut Inventory) {
+    let ident = item.ident.to_string();
+    inv.symbols.insert((
+        scope.target.to_string(),
+        format!("{}::{ident}", scope.module),
+    ));
+    record_pub_if_public(
+        scope,
+        &item.vis,
+        &ident,
+        "static",
+        item.span(),
+        facts::is_ffi_item(&item.attrs, None),
+        inv,
+    );
+    facts::collect_ambient_static(
+        scope.root,
+        scope.path,
+        scope.module,
+        item,
+        scope.is_library,
+        scope.is_test,
+        scope.selected,
+        &mut inv.ambient_statics,
+    );
+}
+
+fn record_pub_if_public(
+    scope: &ScanScope<'_>,
+    vis: &syn::Visibility,
+    ident: &str,
+    kind: &'static str,
+    span: Span,
+    is_ffi: bool,
+    inv: &mut Inventory,
+) {
+    if matches!(vis, syn::Visibility::Public(_)) {
+        facts::record_public_item(
+            scope.root,
+            scope.path,
+            scope.module,
+            scope.target,
+            ident,
+            kind,
+            span,
+            scope.is_library,
+            scope.is_test,
+            is_ffi,
+            scope.selected,
+            &mut inv.public_items,
+        );
+    }
+}
+
+fn scan_free_fn(scope: &ScanScope<'_>, function_item: &syn::ItemFn, inv: &mut Inventory) {
+    let owner = scope.module.to_string();
+    let ident = function_item.sig.ident.to_string();
+    inv.symbols
+        .insert((scope.target.to_string(), format!("{owner}::{ident}")));
+    let is_pub = matches!(function_item.vis, syn::Visibility::Public(_));
+    if is_pub && ident != "main" {
+        facts::record_public_item(
+            scope.root,
+            scope.path,
+            scope.module,
+            scope.target,
+            &ident,
+            "fn",
+            function_item.sig.span(),
+            scope.is_library,
+            scope.is_test,
+            facts::is_ffi_item(&function_item.attrs, function_item.sig.abi.as_ref()),
+            scope.selected,
+            &mut inv.public_items,
+        );
+    }
+    record_function(
+        scope,
+        &owner,
+        &function_item.sig,
+        &function_item.block,
+        is_pub,
+        inv,
+    );
 }
 
 fn scan_module(
@@ -640,34 +916,36 @@ fn scan_module(
     let child = format!("{}::{}", scope.module, item.ident);
     inv.symbols
         .insert((scope.target.to_string(), child.clone()));
+    record_pub_if_public(
+        scope,
+        &item.vis,
+        &item.ident.to_string(),
+        "mod",
+        item.span(),
+        false,
+        inv,
+    );
     if let Some((_, contents)) = &item.content {
         inv.modules.push(Module {
             name: child.clone(),
             target: scope.target.to_string(),
             path: scope.path.to_path_buf(),
+            site: site(scope.root, scope.path, item.span()),
             selected: scope.selected,
         });
-        scan_items(
-            scope.root,
-            scope.path,
-            &scope.module_dir.join(item.ident.to_string()),
-            &child,
-            scope.target,
-            scope.is_library,
-            scope.is_test,
-            scope.selected,
-            scope.selections,
-            scope.features,
-            scope.target_triple,
-            contents,
-            inv,
-            stack,
-        );
+        let child_dir = scope.module_dir.join(item.ident.to_string());
+        let child_scope = ScanScope {
+            module_dir: &child_dir,
+            module: &child,
+            ..*scope
+        };
+        scan_items_scoped(&child_scope, contents, inv, stack);
     } else {
         let file = module_file(scope.path, scope.module_dir, item);
         scan_file(
             scope.root,
             &file,
+            scope.package,
             &child,
             scope.target,
             scope.is_library,
@@ -709,6 +987,7 @@ fn record_function(
     is_public: bool,
     inv: &mut Inventory,
 ) {
+    let qualified = format!("{owner}::{}", sig.ident);
     collect_block_imports(
         scope.root,
         scope.path,
@@ -718,9 +997,12 @@ fn record_function(
         body,
         &mut inv.imports,
     );
+    record_function_unsafe(scope, &qualified, sig, body, inv);
     inv.functions.push(function(
         scope.root,
         scope.path,
+        scope.module,
+        scope.target,
         owner,
         sig,
         body,
@@ -732,12 +1014,48 @@ fn record_function(
     collect_nested_functions(
         scope.root,
         scope.path,
-        &format!("{owner}::{}", sig.ident),
+        scope.lines,
+        scope.module,
+        scope.target,
+        &qualified,
         scope.is_library,
         scope.is_test,
         scope.selected,
         body,
         &mut inv.functions,
+        &mut inv.unsafe_sites,
+    );
+}
+
+fn record_function_unsafe(
+    scope: &ScanScope<'_>,
+    qualified: &str,
+    sig: &syn::Signature,
+    body: &syn::Block,
+    inv: &mut Inventory,
+) {
+    if let Some(unsafety) = sig.unsafety {
+        let loc = site(scope.root, scope.path, unsafety.span);
+        inv.unsafe_sites.push(UnsafeFact {
+            owner: qualified.to_string(),
+            module: scope.module.to_string(),
+            kind: "unsafe-fn",
+            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line),
+            site: loc,
+            is_test: scope.is_test,
+            selected: scope.selected,
+        });
+    }
+    facts::collect_unsafe_blocks(
+        scope.root,
+        scope.path,
+        scope.lines,
+        scope.module,
+        qualified,
+        scope.is_test,
+        scope.selected,
+        body,
+        &mut inv.unsafe_sites,
     );
 }
 
@@ -747,45 +1065,158 @@ fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
         scope.module,
         item.self_ty.to_token_stream().to_string().replace(' ', "")
     );
+    if let Some(unsafety) = item.unsafety {
+        let loc = site(scope.root, scope.path, unsafety.span);
+        inv.unsafe_sites.push(UnsafeFact {
+            owner: owner.clone(),
+            module: scope.module.to_string(),
+            kind: "unsafe-impl",
+            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line),
+            site: loc,
+            is_test: scope.is_test,
+            selected: scope.selected,
+        });
+    }
+    facts::collect_trait_validator(scope.module, scope.selected, item, &mut inv.validators);
+    let base_ty = facts::impl_base_ty(item);
     for member in &item.items {
-        let syn::ImplItem::Fn(method) = member else {
-            continue;
-        };
-        if !active_source(scope, &method.attrs, method.span(), "method", inv) {
-            continue;
+        if let syn::ImplItem::Fn(method) = member {
+            scan_impl_method(scope, &owner, &base_ty, item.trait_.is_none(), method, inv);
         }
-        record_function(
-            scope,
-            &owner,
-            &method.sig,
-            &method.block,
-            matches!(method.vis, syn::Visibility::Public(_)) && item.trait_.is_none(),
-            inv,
+    }
+}
+
+fn scan_impl_method(
+    scope: &ScanScope<'_>,
+    owner: &str,
+    base_ty: &str,
+    is_inherent: bool,
+    method: &syn::ImplItemFn,
+    inv: &mut Inventory,
+) {
+    facts::collect_feature_cfgs(
+        scope.root,
+        scope.path,
+        scope.package,
+        scope.module,
+        &method.attrs,
+        scope.selected,
+        &mut inv.feature_cfgs,
+    );
+    if !active_source(scope, &method.attrs, method.span(), "method", inv) {
+        return;
+    }
+    if is_inherent {
+        facts::collect_method_validator(
+            scope.module,
+            base_ty,
+            scope.selected,
+            method,
+            &mut inv.validators,
         );
     }
+    facts::collect_allow_attrs(
+        scope.root,
+        scope.path,
+        scope.module,
+        &method.attrs,
+        scope.is_test,
+        scope.selected,
+        &mut inv.allow_attrs,
+    );
+    record_function(
+        scope,
+        owner,
+        &method.sig,
+        &method.block,
+        matches!(method.vis, syn::Visibility::Public(_)) && is_inherent,
+        inv,
+    );
 }
 
 fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory) {
     let owner = format!("{}::{}", scope.module, item.ident);
     inv.symbols
         .insert((scope.target.to_string(), owner.clone()));
-    for member in &item.items {
+    record_pub_if_public(
+        scope,
+        &item.vis,
+        &item.ident.to_string(),
+        "trait",
+        item.span(),
+        false,
+        inv,
+    );
+    if let Some(unsafety) = item.unsafety {
+        let loc = site(scope.root, scope.path, unsafety.span);
+        inv.unsafe_sites.push(UnsafeFact {
+            owner: owner.clone(),
+            module: scope.module.to_string(),
+            kind: "unsafe-trait",
+            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line),
+            site: loc,
+            is_test: scope.is_test,
+            selected: scope.selected,
+        });
+    }
+    let (required_methods, total_methods) = scan_trait_methods(scope, &owner, &item.items, inv);
+    inv.traits.push(TraitFact {
+        name: owner,
+        module: scope.module.to_string(),
+        site: site(scope.root, scope.path, item.span()),
+        required_methods,
+        total_methods,
+        selected: scope.selected,
+    });
+}
+
+fn scan_trait_methods(
+    scope: &ScanScope<'_>,
+    owner: &str,
+    items: &[syn::TraitItem],
+    inv: &mut Inventory,
+) -> (Vec<String>, usize) {
+    let mut required_methods = Vec::new();
+    let mut total_methods = 0;
+    for member in items {
         let syn::TraitItem::Fn(method) = member else {
             continue;
         };
-        let Some(body) = &method.default else {
-            continue;
-        };
+        facts::collect_feature_cfgs(
+            scope.root,
+            scope.path,
+            scope.package,
+            scope.module,
+            &method.attrs,
+            scope.selected,
+            &mut inv.feature_cfgs,
+        );
         if !active_source(scope, &method.attrs, method.span(), "trait method", inv) {
             continue;
         }
-        record_function(scope, &owner, &method.sig, body, true, inv);
+        total_methods += 1;
+        if let Some(body) = &method.default {
+            record_function(scope, owner, &method.sig, body, true, inv);
+        } else {
+            required_methods.push(method.sig.ident.to_string());
+        }
     }
+    (required_methods, total_methods)
 }
 
 fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventory) {
     let name = format!("{}::{}", scope.module, item.ident);
     inv.symbols.insert((scope.target.to_string(), name.clone()));
+    let is_public = matches!(item.vis, syn::Visibility::Public(_));
+    record_pub_if_public(
+        scope,
+        &item.vis,
+        &item.ident.to_string(),
+        "struct",
+        item.span(),
+        false,
+        inv,
+    );
     let mut status_field = None;
     let mut option_fields = Vec::new();
     if let syn::Fields::Named(fields) = &item.fields {
@@ -801,17 +1232,38 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
             }
         }
     }
+    let pub_fields = facts::collect_pub_fields(scope.root, scope.path, &item.fields);
     inv.structs.push(StructFact {
         name,
+        target: scope.target.to_string(),
         site: site(scope.root, scope.path, item.span()),
+        is_public,
+        is_test: scope.is_test,
         status_field,
         option_fields,
+        pub_fields,
         module: scope.module.to_string(),
         selected: scope.selected,
     });
 }
 
 fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory) {
+    let last = item.mac.path.segments.last().map(|s| s.ident.to_string());
+    if matches!(last.as_deref(), Some("thread_local" | "lazy_static")) {
+        inv.ambient_statics.push(AmbientStaticFact {
+            owner: format!("{}::{}", scope.module, last.as_deref().unwrap_or("macro")),
+            module: scope.module.to_string(),
+            kind: format!("{}!", last.as_deref().unwrap_or("macro")),
+            site: site(scope.root, scope.path, item.span()),
+            is_library: scope.is_library,
+            is_test: scope.is_test,
+            selected: scope.selected,
+        });
+        return;
+    }
+    if matches!(last.as_deref(), Some("compile_error")) {
+        return;
+    }
     if scope.selected && !(item.ident.is_some() && item.mac.path.is_ident("macro_rules")) {
         inv.diagnostics.push(Diagnostic::new(
             "macro-unavailable",
@@ -920,21 +1372,29 @@ fn collect_block_imports(
 fn collect_nested_functions(
     root: &Path,
     path: &Path,
+    lines: &[&str],
+    module: &str,
+    target: &str,
     owner: &str,
     is_library: bool,
     is_test: bool,
     selected: bool,
     block: &syn::Block,
     output: &mut Vec<Function>,
+    unsafe_sites: &mut Vec<UnsafeFact>,
 ) {
     let mut collector = NestedFunctions {
         root,
         path,
+        lines,
+        module,
+        target,
         owner: owner.to_string(),
         is_library,
         is_test,
         selected,
         output,
+        unsafe_sites,
     };
     collector.visit_block(block);
 }
@@ -942,18 +1402,48 @@ fn collect_nested_functions(
 struct NestedFunctions<'a> {
     root: &'a Path,
     path: &'a Path,
+    lines: &'a [&'a str],
+    module: &'a str,
+    target: &'a str,
     owner: String,
     is_library: bool,
     is_test: bool,
     selected: bool,
     output: &'a mut Vec<Function>,
+    unsafe_sites: &'a mut Vec<UnsafeFact>,
 }
 
 impl<'ast> Visit<'ast> for NestedFunctions<'_> {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        let qualified = format!("{}::{}", self.owner, item.sig.ident);
+        if let Some(unsafety) = item.sig.unsafety {
+            let loc = site(self.root, self.path, unsafety.span);
+            self.unsafe_sites.push(UnsafeFact {
+                owner: qualified.clone(),
+                module: self.module.to_string(),
+                kind: "unsafe-fn",
+                has_safety_comment: facts::has_safety_comment(self.lines, loc.line),
+                site: loc,
+                is_test: self.is_test,
+                selected: self.selected,
+            });
+        }
+        facts::collect_unsafe_blocks(
+            self.root,
+            self.path,
+            self.lines,
+            self.module,
+            &qualified,
+            self.is_test,
+            self.selected,
+            &item.block,
+            self.unsafe_sites,
+        );
         self.output.push(function(
             self.root,
             self.path,
+            self.module,
+            self.target,
             &self.owner,
             &item.sig,
             &item.block,
@@ -962,8 +1452,7 @@ impl<'ast> Visit<'ast> for NestedFunctions<'_> {
             self.is_test,
             self.selected,
         ));
-        let child_owner = format!("{}::{}", self.owner, item.sig.ident);
-        let previous = std::mem::replace(&mut self.owner, child_owner);
+        let previous = std::mem::replace(&mut self.owner, qualified);
         self.visit_block(&item.block);
         self.owner = previous;
     }
@@ -1003,6 +1492,8 @@ fn function(
     root: &Path,
     path: &Path,
     module: &str,
+    target: &str,
+    owner: &str,
     sig: &syn::Signature,
     body: &syn::Block,
     is_public: bool,
@@ -1021,8 +1512,20 @@ fn function(
             syn::FnArg::Receiver(_) => Some("self".to_string()),
         })
         .collect();
+    let mut param_types = Vec::new();
+    for arg in &sig.inputs {
+        if let syn::FnArg::Typed(pat) = arg {
+            param_types.extend(facts::extract_type_paths(&pat.ty));
+        }
+    }
+    let return_type_paths = match &sig.output {
+        syn::ReturnType::Default => Vec::new(),
+        syn::ReturnType::Type(_, ty) => facts::extract_type_paths(ty),
+    };
     Function {
-        name: format!("{module}::{}", sig.ident),
+        name: format!("{owner}::{}", sig.ident),
+        module: module.to_string(),
+        target: target.to_string(),
         site: site(root, path, sig.span()),
         end_line: body
             .stmts
@@ -1033,7 +1536,10 @@ fn function(
         is_public,
         is_library,
         is_test,
+        is_async: sig.asyncness.is_some(),
         params,
+        param_types,
+        return_type_paths,
         body: body.clone(),
         output: sig.output.clone(),
         selected,
@@ -1168,6 +1674,10 @@ fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
         syn::Item::Impl(v) => &v.attrs,
         syn::Item::Trait(v) => &v.attrs,
         syn::Item::Struct(v) => &v.attrs,
+        syn::Item::Enum(v) => &v.attrs,
+        syn::Item::Const(v) => &v.attrs,
+        syn::Item::Type(v) => &v.attrs,
+        syn::Item::Static(v) => &v.attrs,
         syn::Item::Macro(v) => &v.attrs,
         _ => &[],
     }

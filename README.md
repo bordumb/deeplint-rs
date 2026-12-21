@@ -24,3 +24,5 @@ cargo build --release
 See [AGENTS.md](AGENTS.md) for contributor conventions.
 
 See [Spec 0002](docs/specs/0002_comparison_and_boundary_signals.md) for revision comparison, configured committed-outcome and history-path rules, and independent similarity pairs. `compare --move OLD=NEW` pairs a symbol whose module changed; it requires complete reports from the same analysis context. The two source rules require explicit policy entries because the analyzer cannot infer commit meaning or full-history work from syntax alone.
+
+See [Spec 0003](docs/specs/0003_architecture_and_rust_signals.md) for allowlist layering policies, transitive crate dependency checks, module coupling hubs, boundary type leakage, ambient global state, invariant-bypassing `pub` fields, visibility/facade/wildcard hygiene, non-additive features, workspace dependency drift, opaque library errors, library panic surface, discarded effect results, `unsafe` containment, blocking-in-async and general call-path policies, kitchen-sink traits, test-isolation hazards, and structural deltas in `compare`.

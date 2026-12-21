@@ -1,6 +1,6 @@
 //! Compare two complete NDJSON reports without inspecting source checkouts.
 
-use crate::model::{Context, Diagnostic};
+use crate::model::{Context, Coupling, Diagnostic, StructureSnapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,8 @@ struct Summary {
     status: String,
     diagnostics: usize,
     context: Context,
+    #[serde(default)]
+    structure: Option<StructureSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,7 @@ struct Finding {
 struct Report {
     context: Context,
     findings: Vec<Finding>,
+    structure: Option<StructureSnapshot>,
 }
 
 fn read_report(path: &Path) -> Result<Report, String> {
@@ -79,6 +82,7 @@ fn read_report(path: &Path) -> Result<Report, String> {
     Ok(Report {
         context: summary.context,
         findings,
+        structure: summary.structure,
     })
 }
 
@@ -90,21 +94,53 @@ fn scope(path: &str) -> &'static str {
     }
 }
 
+const OWNER_QUALIFIERS: &[&str] = &[
+    "policy",
+    "scanner",
+    "target_function",
+    "collection",
+    "outcome_fields",
+    "callee",
+    "discard_kind",
+    "ambient_kind",
+    "hazard_kind",
+    "detail",
+    "kind",
+    "position",
+    "resolved_type",
+    "resolved_call",
+    "target",
+];
+
+const FALLBACK_FIELDS: &[&str] = &[
+    "policy",
+    "from_module",
+    "to_module",
+    "raw_path",
+    "package",
+    "dependency",
+    "feature",
+    "features",
+    "module",
+    "collection",
+    "rename",
+    "kind",
+];
+
+fn join_evidence_fields(evidence: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .filter_map(|name| evidence.get(*name).map(|value| format!("{name}={value}")))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 fn identity(finding: &Finding, moved: &BTreeMap<String, String>) -> String {
-    let owner = finding.evidence.get("owner").and_then(Value::as_str);
-    let subject = if let Some(owner) = owner {
+    let subject = if let Some(owner) = finding.evidence.get("owner").and_then(Value::as_str) {
         let canonical = moved.get(owner).map_or(owner, String::as_str);
-        let qualifiers = ["policy", "scanner", "collection", "outcome_fields"]
-            .iter()
-            .filter_map(|name| {
-                finding
-                    .evidence
-                    .get(*name)
-                    .map(|value| format!("{name}={value}"))
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        format!("{canonical}|{qualifiers}")
+        format!(
+            "{canonical}|{}",
+            join_evidence_fields(&finding.evidence, OWNER_QUALIFIERS)
+        )
     } else if let (Some(left), Some(right)) = (
         finding
             .evidence
@@ -121,26 +157,11 @@ fn identity(finding: &Finding, moved: &BTreeMap<String, String>) -> String {
     } else if let Some(members) = finding.evidence.get("members") {
         format!("members={members}")
     } else {
-        let fields = [
-            "policy",
-            "from_module",
-            "to_module",
-            "package",
-            "dependency",
-            "collection",
-            "rename",
-            "kind",
-        ];
-        let parts: Vec<String> = fields
-            .iter()
-            .filter_map(|name| {
-                finding
-                    .evidence
-                    .get(*name)
-                    .map(|value| format!("{name}={value}"))
-            })
-            .collect();
-        format!("{}|{}", finding.path, parts.join("|"))
+        format!(
+            "{}|{}",
+            finding.path,
+            join_evidence_fields(&finding.evidence, FALLBACK_FIELDS)
+        )
     };
     format!("{}|{}|{subject}", finding.rule, scope(&finding.path))
 }
@@ -170,6 +191,9 @@ fn measurements(finding: &Finding) -> Value {
             "scan_line",
             "conversion_line",
             "call_line",
+            "discard_line",
+            "branch_line",
+            "line",
         ] {
             fields.remove(key);
         }
@@ -187,41 +211,7 @@ pub fn run(base: &Path, candidate: &Path, format: &str, move_args: &[String]) ->
                 }
             } else {
                 for record in records {
-                    match record["type"].as_str().unwrap_or("") {
-                        "comparison-count" => println!(
-                            "{} {}: {} -> {}",
-                            record["scope"].as_str().unwrap_or(""),
-                            record["rule"].as_str().unwrap_or(""),
-                            record["base"],
-                            record["candidate"]
-                        ),
-                        "comparison-size" => println!(
-                            "{} flagged function lines: max {} -> {}, cumulative {} -> {}",
-                            record["scope"].as_str().unwrap_or(""),
-                            record["base_max_flagged_function_lines"],
-                            record["candidate_max_flagged_function_lines"],
-                            record["base_cumulative_flagged_function_lines"],
-                            record["candidate_cumulative_flagged_function_lines"]
-                        ),
-                        "comparison-finding" => println!(
-                            "{} {} {}: {} -> {}{}",
-                            record["status"].as_str().unwrap_or(""),
-                            record["rule"].as_str().unwrap_or(""),
-                            record["identity"].as_str().unwrap_or(""),
-                            record["base_path"].as_str().unwrap_or("-"),
-                            record["candidate_path"].as_str().unwrap_or("-"),
-                            if record["measurement_changed"] == true {
-                                " (measurement changed)"
-                            } else {
-                                ""
-                            }
-                        ),
-                        "comparison-summary" => println!(
-                            "{} persistent, {} added, {} removed (test scope classified by path)",
-                            record["persistent"], record["added"], record["removed"]
-                        ),
-                        _ => println!("comparison: {}", record["type"]),
-                    }
+                    print_text_record(&record);
                 }
             }
             0
@@ -230,13 +220,67 @@ pub fn run(base: &Path, candidate: &Path, format: &str, move_args: &[String]) ->
     }
 }
 
+fn print_text_record(record: &Value) {
+    match record["type"].as_str().unwrap_or("") {
+        "comparison-count" => println!(
+            "{} {}: {} -> {}",
+            record["scope"].as_str().unwrap_or(""),
+            record["rule"].as_str().unwrap_or(""),
+            record["base"],
+            record["candidate"]
+        ),
+        "comparison-size" => println!(
+            "{} flagged function lines: max {} -> {}, cumulative {} -> {}",
+            record["scope"].as_str().unwrap_or(""),
+            record["base_max_flagged_function_lines"],
+            record["candidate_max_flagged_function_lines"],
+            record["base_cumulative_flagged_function_lines"],
+            record["candidate_cumulative_flagged_function_lines"]
+        ),
+        "comparison-finding" => println!(
+            "{} {} {}: {} -> {}{}",
+            record["status"].as_str().unwrap_or(""),
+            record["rule"].as_str().unwrap_or(""),
+            record["identity"].as_str().unwrap_or(""),
+            record["base_path"].as_str().unwrap_or("-"),
+            record["candidate_path"].as_str().unwrap_or("-"),
+            if record["measurement_changed"] == true {
+                " (measurement changed)"
+            } else {
+                ""
+            }
+        ),
+        "comparison-structure" => println!(
+            "structure: deps +{} -{}, edges +{} -{}, unsafe {} -> {}, allow {} -> {}",
+            record["added_crate_dependencies"]
+                .as_array()
+                .map_or(0, Vec::len),
+            record["removed_crate_dependencies"]
+                .as_array()
+                .map_or(0, Vec::len),
+            record["added_module_edges"].as_array().map_or(0, Vec::len),
+            record["removed_module_edges"]
+                .as_array()
+                .map_or(0, Vec::len),
+            record["base_unsafe_sites"],
+            record["candidate_unsafe_sites"],
+            record["base_allow_attributes"],
+            record["candidate_allow_attributes"]
+        ),
+        "comparison-summary" => println!(
+            "{} persistent, {} added, {} removed (test scope classified by path)",
+            record["persistent"], record["added"], record["removed"]
+        ),
+        _ => println!("comparison: {}", record["type"]),
+    }
+}
+
 fn report_input_error(format: &str, reason: String) -> i32 {
     let diagnostic = Diagnostic::new("comparison-input", reason, None);
     if format == "ndjson" {
-        println!(
-            "{}",
-            serde_json::to_string(&diagnostic).expect("diagnostic is serializable")
-        );
+        if let Ok(serialized) = serde_json::to_string(&diagnostic) {
+            println!("{serialized}");
+        }
     } else {
         eprintln!("comparison-input: {}", diagnostic.message);
     }
@@ -266,17 +310,41 @@ fn compare(
         &candidate_label,
         &mut records,
     )?;
+    let (added, removed, persistent) = append_finding_records(
+        &base_index,
+        &candidate_index,
+        &base_label,
+        &candidate_label,
+        &mut records,
+    );
+    if let (Some(base_struct), Some(cand_struct)) = (&base.structure, &candidate.structure) {
+        records.push(structure_delta_record(
+            &base_label,
+            &candidate_label,
+            base_struct,
+            cand_struct,
+        ));
+    }
+    records.push(json!({"schema_version":1,"type":"comparison-summary","base_report":base_label,"candidate_report":candidate_label,"status":"complete","added":added,"removed":removed,"persistent":persistent,"scope_classification":"path-component:tests"}));
+    Ok(records)
+}
+
+fn append_finding_records(
+    base_index: &BTreeMap<String, &Finding>,
+    candidate_index: &BTreeMap<String, &Finding>,
+    base_label: &str,
+    candidate_label: &str,
+    records: &mut Vec<Value>,
+) -> (usize, usize, usize) {
     let identities: BTreeSet<_> = base_index
         .keys()
         .chain(candidate_index.keys())
         .cloned()
         .collect();
-    let mut added = 0;
-    let mut removed = 0;
-    let mut persistent = 0;
+    let (mut added, mut removed, mut persistent) = (0, 0, 0);
     for key in identities {
-        let left = base_index.get(&key);
-        let right = candidate_index.get(&key);
+        let left = base_index.get(&key).copied();
+        let right = candidate_index.get(&key).copied();
         let status = match (left, right) {
             (Some(_), Some(_)) => {
                 persistent += 1;
@@ -290,13 +358,100 @@ fn compare(
                 added += 1;
                 "added"
             }
-            _ => unreachable!(),
+            _ => continue,
         };
-        let finding = right.or(left).expect("union key has a finding");
+        let Some(finding) = right.or(left) else {
+            continue;
+        };
         records.push(json!({"schema_version":1,"type":"comparison-finding","base_report":base_label,"candidate_report":candidate_label,"identity":key,"rule":finding.rule,"scope":scope(&finding.path),"status":status,"base_path":left.map(|f| f.path.as_str()),"base_line":left.map(|f| f.line),"base_column":left.map(|f| f.column),"candidate_path":right.map(|f| f.path.as_str()),"candidate_line":right.map(|f| f.line),"candidate_column":right.map(|f| f.column),"measurement_changed":left.zip(right).is_some_and(|(a,b)| measurements(a) != measurements(b))}));
     }
-    records.push(json!({"schema_version":1,"type":"comparison-summary","base_report":base_label,"candidate_report":candidate_label,"status":"complete","added":added,"removed":removed,"persistent":persistent,"scope_classification":"path-component:tests"}));
-    Ok(records)
+    (added, removed, persistent)
+}
+
+fn structure_delta_record(
+    base_label: &str,
+    candidate_label: &str,
+    base: &StructureSnapshot,
+    candidate: &StructureSnapshot,
+) -> Value {
+    let added_deps: Vec<&str> = candidate
+        .crate_dependencies
+        .difference(&base.crate_dependencies)
+        .map(String::as_str)
+        .collect();
+    let removed_deps: Vec<&str> = base
+        .crate_dependencies
+        .difference(&candidate.crate_dependencies)
+        .map(String::as_str)
+        .collect();
+    let added_edges: Vec<&str> = candidate
+        .module_edges
+        .difference(&base.module_edges)
+        .map(String::as_str)
+        .collect();
+    let removed_edges: Vec<&str> = base
+        .module_edges
+        .difference(&candidate.module_edges)
+        .map(String::as_str)
+        .collect();
+    json!({
+        "schema_version": 1,
+        "type": "comparison-structure",
+        "base_report": base_label,
+        "candidate_report": candidate_label,
+        "added_crate_dependencies": added_deps,
+        "removed_crate_dependencies": removed_deps,
+        "added_module_edges": added_edges,
+        "removed_module_edges": removed_edges,
+        "coupling_changes": coupling_changes(base, candidate),
+        "base_unsafe_sites": base.unsafe_sites,
+        "candidate_unsafe_sites": candidate.unsafe_sites,
+        "base_allow_attributes": base.allow_attributes,
+        "candidate_allow_attributes": candidate.allow_attributes,
+        "pub_item_changes": pub_item_changes(base, candidate)
+    })
+}
+
+fn coupling_changes(
+    base: &StructureSnapshot,
+    candidate: &StructureSnapshot,
+) -> BTreeMap<String, Value> {
+    let zero = Coupling::default();
+    let mut changes = BTreeMap::new();
+    for module in base
+        .module_coupling
+        .keys()
+        .chain(candidate.module_coupling.keys())
+    {
+        let before = base.module_coupling.get(module).unwrap_or(&zero);
+        let after = candidate.module_coupling.get(module).unwrap_or(&zero);
+        if before != after {
+            changes.insert(
+                module.clone(),
+                json!({"base_fan_in":before.fan_in,"candidate_fan_in":after.fan_in,"base_fan_out":before.fan_out,"candidate_fan_out":after.fan_out}),
+            );
+        }
+    }
+    changes
+}
+
+fn pub_item_changes(
+    base: &StructureSnapshot,
+    candidate: &StructureSnapshot,
+) -> BTreeMap<String, Value> {
+    let mut changes = BTreeMap::new();
+    for module in base
+        .module_pub_items
+        .keys()
+        .chain(candidate.module_pub_items.keys())
+    {
+        let before = base.module_pub_items.get(module).copied().unwrap_or(0);
+        let after = candidate.module_pub_items.get(module).copied().unwrap_or(0);
+        if before != after {
+            changes.insert(module.clone(), json!({"base":before,"candidate":after}));
+        }
+    }
+    changes
 }
 
 fn validated_moves(
