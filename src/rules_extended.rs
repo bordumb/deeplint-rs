@@ -23,7 +23,7 @@ pub(crate) fn evaluate_extended(
     transitive_crate_deps(inv, config, context, out);
     module_coupling_hubs(inv, edges, config, context, out);
     boundary_type_leakage(inv, &aliases, config, context, out);
-    ambient_global_state(inv, &aliases, config, context, out);
+    ambient_global_state(inv, &aliases, &imports, config, context, out);
     invariant_bypass_pub_fields(inv, config, context, out);
     overbroad_pub_visibility(inv, config, context, out);
     wildcard_reexports(inv, config, context, out);
@@ -420,12 +420,13 @@ fn check_leaked_types(
 fn ambient_global_state(
     inv: &Inventory,
     aliases: &ModuleAliasMap,
+    imports: &ImportScopes,
     config: &Config,
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
     ambient_statics_rule(inv, config, context, out);
-    ambient_calls_rule(inv, aliases, config, context, out);
+    ambient_calls_rule(inv, aliases, imports, config, context, out);
 }
 
 fn is_ambient_allowed(module: &str, config: &Config) -> bool {
@@ -463,6 +464,7 @@ fn ambient_statics_rule(
 fn ambient_calls_rule(
     inv: &Inventory,
     aliases: &ModuleAliasMap,
+    imports: &ImportScopes,
     config: &Config,
     context: &Context,
     out: &mut Vec<Finding>,
@@ -474,7 +476,12 @@ fn ambient_calls_rule(
         calls.visit_block(&f.body);
         let mut reported = BTreeSet::new();
         for (raw, span) in calls.calls {
-            let resolved = resolve_type_or_call(&f.target, &f.module, &raw, aliases);
+            let mut resolved = resolve_type_or_call(&f.target, &f.module, &raw, aliases);
+            if !is_ambient_call(&resolved)
+                && let Some(via_glob) = imports.resolve_via_globs(&f.module, &raw)
+            {
+                resolved = via_glob;
+            }
             if !is_ambient_call(&resolved) || !reported.insert(resolved.clone()) {
                 continue;
             }

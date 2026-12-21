@@ -130,6 +130,97 @@ impl ImportScopes {
         }
         scopes
     }
+    pub(crate) fn has_glob(&self, module: &str) -> bool {
+        self.globs.contains_key(module)
+    }
+
+    pub(crate) fn resolve_glob_symbol(
+        &self,
+        module: &str,
+        raw: &str,
+        symbols: &BTreeSet<(String, String)>,
+        target: &str,
+    ) -> Option<String> {
+        let head = raw.split("::").next()?;
+        let mut seen = BTreeSet::new();
+        let mut matches = BTreeSet::new();
+        self.walk_glob_symbol(
+            &format!("{module}::{head}"),
+            symbols,
+            target,
+            &mut seen,
+            &mut matches,
+        );
+        (matches.len() == 1)
+            .then(|| matches.into_iter().next())
+            .flatten()
+    }
+
+    fn walk_glob_symbol(
+        &self,
+        path: &str,
+        symbols: &BTreeSet<(String, String)>,
+        target: &str,
+        seen: &mut BTreeSet<String>,
+        matches: &mut BTreeSet<String>,
+    ) {
+        if seen.len() >= 128 || path.len() > 512 || !seen.insert(path.to_string()) {
+            return;
+        }
+        if symbols.contains(&(target.to_string(), path.to_string())) {
+            matches.insert(path.to_string());
+            return;
+        }
+        let Some((namespace, name)) = path.rsplit_once("::") else {
+            return;
+        };
+        if let Some(dests) = self.named.get(&(namespace.to_string(), name.to_string())) {
+            for dest in dests {
+                self.walk_glob_symbol(dest, symbols, target, seen, matches);
+            }
+        }
+        if let Some(globs) = self.globs.get(namespace) {
+            for dest in globs {
+                self.walk_glob_symbol(&format!("{dest}::{name}"), symbols, target, seen, matches);
+            }
+        }
+    }
+
+    pub(crate) fn resolve_via_globs(&self, module: &str, raw: &str) -> Option<String> {
+        let (head, tail) = raw.split_once("::").map_or((raw, ""), |(h, t)| (h, t));
+        let mut seen = BTreeSet::new();
+        let mut matches = BTreeSet::new();
+        self.walk_named_through_globs(module, head, &mut seen, &mut matches);
+        if matches.len() != 1 {
+            return None;
+        }
+        let dest = matches.into_iter().next()?;
+        Some(if tail.is_empty() {
+            dest
+        } else {
+            format!("{dest}::{tail}")
+        })
+    }
+
+    fn walk_named_through_globs(
+        &self,
+        namespace: &str,
+        name: &str,
+        seen: &mut BTreeSet<String>,
+        matches: &mut BTreeSet<String>,
+    ) {
+        if seen.len() >= 64 || !seen.insert(namespace.to_string()) {
+            return;
+        }
+        if let Some(dests) = self.named.get(&(namespace.to_string(), name.to_string())) {
+            matches.extend(dests.iter().cloned());
+        }
+        if let Some(globs) = self.globs.get(namespace) {
+            for dest in globs {
+                self.walk_named_through_globs(dest, name, seen, matches);
+            }
+        }
+    }
 }
 
 fn absolute_import(from: &str, raw: &str) -> String {
@@ -144,6 +235,8 @@ fn absolute_import(from: &str, raw: &str) -> String {
         format!("{}::{rest}", parts[0])
     } else if let Some(rest) = raw.strip_prefix("self::") {
         format!("{from}::{rest}")
+    } else if raw.starts_with("std::") || raw.starts_with("core::") || raw.starts_with("alloc::") {
+        raw.to_string()
     } else {
         let mut level = parts.len();
         let mut rest = raw;

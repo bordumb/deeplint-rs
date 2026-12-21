@@ -319,7 +319,46 @@ fn imports(
             });
         }
     }
+    append_glob_reference_edges(inv, &modules, &mut edges);
     edges
+}
+
+fn append_glob_reference_edges(
+    inv: &Inventory,
+    modules: &BTreeMap<&str, BTreeSet<&str>>,
+    edges: &mut Vec<Edge>,
+) {
+    let scopes = ImportScopes::new(inv);
+    let mut seen = BTreeSet::new();
+    for f in inv.functions.iter().filter(|f| f.selected && !f.is_test) {
+        if !scopes.has_glob(&f.module) {
+            continue;
+        }
+        let Some(names) = modules.get(f.target.as_str()) else {
+            continue;
+        };
+        for raw_ty in f.param_types.iter().chain(&f.return_type_paths) {
+            let Some(resolved) =
+                scopes.resolve_glob_symbol(&f.module, raw_ty, &inv.symbols, &f.target)
+            else {
+                continue;
+            };
+            let Some(dest) = names
+                .iter()
+                .filter(|name| prefix(name, &resolved, "::"))
+                .max_by_key(|name| name.len())
+            else {
+                continue;
+            };
+            if *dest != f.module && seen.insert((&f.target, &f.module, *dest)) {
+                edges.push(Edge {
+                    from: format!("{}|{}", f.target, f.module),
+                    to: format!("{}|{}", f.target, dest),
+                    site: f.site.clone(),
+                });
+            }
+        }
+    }
 }
 
 fn resolve_internal_import(

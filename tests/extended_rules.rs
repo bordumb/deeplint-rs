@@ -832,3 +832,45 @@ cfg_if::cfg_if! {
     );
     assert_eq!(records.last().unwrap()["diagnostics"], 0);
 }
+
+#[test]
+fn flat_super_glob_resolves_referenced_types_and_ambient_calls() {
+    let fixture = project(
+        r#"
+use std::env;
+pub(crate) use self::types::Token;
+mod types {
+    pub struct Token;
+}
+mod worker {
+    use super::*;
+    pub fn process(_: Token) -> Option<String> {
+        env::var("SECRET").ok()
+    }
+}
+mod unused_glob {
+    use super::*;
+    pub fn pure_fn() -> u8 { 1 }
+}
+"#,
+        "",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 0);
+    let edges = records.last().unwrap()["structure"]["module_edges"]
+        .as_array()
+        .unwrap();
+    assert!(edges.iter().any(|e| {
+        e.as_str()
+            .unwrap()
+            .contains("fixture::worker->fixture::types")
+    }));
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("fixture::unused_glob->"))
+    );
+    let ambient = findings(&records, "ambient-global-state");
+    assert_eq!(ambient.len(), 1);
+    assert_eq!(ambient[0]["evidence"]["owner"], "fixture::worker::process");
+}
