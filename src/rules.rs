@@ -315,6 +315,7 @@ fn imports(
             edges.push(Edge {
                 from: format!("{}|{}", import.target, import.from),
                 to: format!("{}|{}", import.target, destination),
+                is_reexport: import.public,
                 site: import.site.clone(),
             });
         }
@@ -354,6 +355,7 @@ fn append_glob_reference_edges(
                 edges.push(Edge {
                     from: format!("{}|{}", f.target, f.module),
                     to: format!("{}|{}", f.target, dest),
+                    is_reexport: false,
                     site: f.site.clone(),
                 });
             }
@@ -389,25 +391,44 @@ fn resolve_internal_import(
     None
 }
 
+fn is_cycle_exempt_edge(edge: &Edge) -> bool {
+    let from = module_display(&edge.from);
+    let to = module_display(&edge.to);
+    if edge.is_reexport && !from.contains("::") {
+        return true;
+    }
+    matches!(
+        (
+            to.strip_prefix(from).and_then(|s| s.strip_prefix("::")),
+            from.strip_prefix(to).and_then(|s| s.strip_prefix("::")),
+        ),
+        (Some("private" | "sealed"), _) | (_, Some("private" | "sealed"))
+    )
+}
+
 fn cycles(edges: &[Edge], config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let active_edges: Vec<&Edge> = edges
+        .iter()
+        .filter(|edge| !is_cycle_exempt_edge(edge))
+        .collect();
     let mut graph: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
-    for edge in edges {
+    for edge in &active_edges {
         graph
             .entry(edge.from.clone())
             .or_default()
-            .push(edge.clone());
+            .push((*edge).clone());
     }
     for values in graph.values_mut() {
         values.sort_by(|a, b| {
             (&a.to, &a.site.path, a.site.line).cmp(&(&b.to, &b.site.path, b.site.line))
         });
     }
-    let nodes: BTreeSet<String> = edges
+    let nodes: BTreeSet<String> = active_edges
         .iter()
         .flat_map(|e| [e.from.clone(), e.to.clone()])
         .collect();
     let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for edge in edges {
+    for edge in &active_edges {
         reverse
             .entry(edge.to.clone())
             .or_default()

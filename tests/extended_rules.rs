@@ -874,3 +874,30 @@ mod unused_glob {
     assert_eq!(ambient.len(), 1);
     assert_eq!(ambient[0]["evidence"]["owner"], "fixture::worker::process");
 }
+
+#[test]
+fn crate_root_reexports_and_private_submodules_do_not_trigger_cycles() {
+    let fixture = project(
+        r#"
+pub use crate::error::ErrType;
+pub struct Shared;
+mod error {
+    use crate::Shared;
+    pub struct ErrType(pub Shared);
+}
+mod api {
+    use self::private::Sealed;
+    pub trait Api: Sealed {}
+    mod private {
+        use super::Api;
+        pub trait Sealed {}
+        pub fn _use_api<T: Api>() {}
+    }
+}
+"#,
+        "",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 0);
+    assert!(findings(&records, "module-use-cycle").is_empty());
+}

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Edge {
     pub(crate) from: String,
     pub(crate) to: String,
+    pub(crate) is_reexport: bool,
     pub(crate) site: Site,
 }
 
