@@ -110,6 +110,115 @@ pub(crate) fn is_sealed_trait(item: &syn::ItemTrait) -> bool {
     })
 }
 
+pub(crate) fn extract_cfg_wrapper_macro(
+    item: &syn::ItemMacro,
+) -> Option<(String, Vec<syn::Attribute>)> {
+    let ident = item.ident.as_ref()?;
+    if !item.mac.path.is_ident("macro_rules") {
+        return None;
+    }
+    let text = item.mac.tokens.to_string();
+    if !text.contains(": item") && !text.contains(":item") {
+        return None;
+    }
+    let (_, rhs) = text.split_once("=>")?;
+    let cfg_start = rhs.find("# [cfg").or_else(|| rhs.find("#[cfg"))?;
+    let mut depth = 0usize;
+    let mut cfg_end = None;
+    for (offset, ch) in rhs[cfg_start..].char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    cfg_end = Some(cfg_start + offset + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let attr_src = &rhs[cfg_start..cfg_end?];
+    let wrapped = format!("{attr_src}\nstruct __DeeplintDummy;");
+    let parsed = syn::parse_str::<syn::ItemStruct>(&wrapped).ok()?;
+    (!parsed.attrs.is_empty()).then_some((ident.to_string(), parsed.attrs))
+}
+
+pub(crate) enum CfgIfOutcome {
+    Matched(Vec<syn::Item>),
+    NoneMatched,
+    Unavailable(String),
+    Unparsed,
+}
+
+pub(crate) fn eval_cfg_if(
+    tokens: &proc_macro2::TokenStream,
+    features: &[String],
+    target_triple: &str,
+    is_test: bool,
+) -> CfgIfOutcome {
+    let Ok(branches) = syn::parse2::<CfgIfBranches>(tokens.clone()) else {
+        return CfgIfOutcome::Unparsed;
+    };
+    for branch in branches.0 {
+        match branch.cfg {
+            Some(attrs) => match cfg_active(&attrs, features, target_triple, is_test) {
+                Ok(true) => return CfgIfOutcome::Matched(branch.items),
+                Ok(false) => continue,
+                Err(expr) => return CfgIfOutcome::Unavailable(expr),
+            },
+            None => return CfgIfOutcome::Matched(branch.items),
+        }
+    }
+    CfgIfOutcome::NoneMatched
+}
+
+struct CfgIfBranch {
+    cfg: Option<Vec<syn::Attribute>>,
+    items: Vec<syn::Item>,
+}
+
+struct CfgIfBranches(Vec<CfgIfBranch>);
+
+impl syn::parse::Parse for CfgIfBranches {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let mut branches = Vec::new();
+        input.parse::<syn::Token![if]>()?;
+        let attrs = input.call(syn::Attribute::parse_outer)?;
+        let content;
+        syn::braced!(content in input);
+        let file: syn::File = content.parse()?;
+        branches.push(CfgIfBranch {
+            cfg: Some(attrs),
+            items: file.items,
+        });
+        while input.peek(syn::Token![else]) {
+            input.parse::<syn::Token![else]>()?;
+            if input.peek(syn::Token![if]) {
+                input.parse::<syn::Token![if]>()?;
+                let attrs = input.call(syn::Attribute::parse_outer)?;
+                let content;
+                syn::braced!(content in input);
+                let file: syn::File = content.parse()?;
+                branches.push(CfgIfBranch {
+                    cfg: Some(attrs),
+                    items: file.items,
+                });
+            } else {
+                let content;
+                syn::braced!(content in input);
+                let file: syn::File = content.parse()?;
+                branches.push(CfgIfBranch {
+                    cfg: None,
+                    items: file.items,
+                });
+                break;
+            }
+        }
+        Ok(Self(branches))
+    }
+}
+
 pub(crate) fn is_noop_macro_item(item: &syn::Item) -> bool {
     let syn::Item::Macro(mac) = item else {
         return false;

@@ -779,3 +779,56 @@ impl Owner {
     assert!(findings(&records, "pass-through-wrapper").is_empty());
     assert_eq!(records.last().unwrap()["diagnostics"], 0);
 }
+
+#[test]
+fn cfg_if_and_local_cfg_wrapper_macros_discover_modules() {
+    let fixture = project(
+        r#"
+macro_rules! if_native {
+    ($($item:item)*) => {$(
+        #[cfg(not(target_arch = "wasm32"))]
+        $item
+    )*}
+}
+macro_rules! if_wasm {
+    ($($item:item)*) => {$(
+        #[cfg(target_arch = "wasm32")]
+        $item
+    )*}
+}
+if_native! {
+    pub mod active_mod {
+        pub fn panicky(x: Option<u8>) -> u8 { x.unwrap() }
+    }
+}
+if_wasm! {
+    pub mod inactive_mod {
+        pub fn skipped(x: Option<u8>) -> u8 { x.unwrap() }
+    }
+}
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "wasm32")] {
+        pub fn wasm_branch(x: Option<u8>) -> u8 { x.unwrap() }
+    } else {
+        pub fn native_branch(x: Option<u8>) -> u8 { x.unwrap() }
+    }
+}
+"#,
+        "",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 0);
+    let panics = findings(&records, "library-panic-surface");
+    assert_eq!(panics.len(), 2);
+    assert!(
+        panics
+            .iter()
+            .any(|h| h["evidence"]["owner"] == "fixture::active_mod::panicky")
+    );
+    assert!(
+        panics
+            .iter()
+            .any(|h| h["evidence"]["owner"] == "fixture::native_branch")
+    );
+    assert_eq!(records.last().unwrap()["diagnostics"], 0);
+}

@@ -30,6 +30,7 @@ pub struct Inventory {
     pub ambient_statics: Vec<AmbientStaticFact>,
     pub test_hazards: Vec<TestHazardFact>,
     pub diagnostics: Vec<Diagnostic>,
+    pub cfg_wrapper_macros: BTreeMap<String, Vec<syn::Attribute>>,
     pub packages: Vec<Package>,
     pub package_names: BTreeMap<String, String>,
     pub resolved_deps: BTreeMap<String, Vec<(String, Vec<String>)>>,
@@ -867,7 +868,7 @@ fn scan_active_item(
             );
         }
         syn::Item::Static(item) => scan_static_item(scope, item, inv),
-        syn::Item::Macro(item) => scan_macro(scope, item, inv),
+        syn::Item::Macro(item) => scan_macro(scope, item, inv, stack),
         _ => {}
     }
 }
@@ -1276,7 +1277,16 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
     });
 }
 
-fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory) {
+fn scan_macro(
+    scope: &ScanScope<'_>,
+    item: &syn::ItemMacro,
+    inv: &mut Inventory,
+    stack: &mut BTreeSet<PathBuf>,
+) {
+    if let Some((name, attrs)) = facts::extract_cfg_wrapper_macro(item) {
+        inv.cfg_wrapper_macros.insert(name, attrs);
+        return;
+    }
     let full_name = item
         .mac
         .path
@@ -1298,6 +1308,17 @@ fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory)
         });
         return;
     }
+    if last.as_deref() == Some("cfg_if") {
+        scan_cfg_if_macro(scope, item, inv, stack);
+        return;
+    }
+    if let Some(attrs) = last
+        .as_deref()
+        .and_then(|name| inv.cfg_wrapper_macros.get(name).cloned())
+    {
+        scan_cfg_wrapper_macro(scope, item, &attrs, inv, stack);
+        return;
+    }
     if matches!(last.as_deref(), Some("compile_error"))
         || scope
             .allowed_macros
@@ -1314,6 +1335,67 @@ fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory)
             ),
             site(scope.root, scope.path, item.span()),
         ));
+    }
+}
+
+fn scan_cfg_if_macro(
+    scope: &ScanScope<'_>,
+    item: &syn::ItemMacro,
+    inv: &mut Inventory,
+    stack: &mut BTreeSet<PathBuf>,
+) {
+    match facts::eval_cfg_if(
+        &item.mac.tokens,
+        scope.features,
+        scope.target_triple,
+        scope.is_test,
+    ) {
+        facts::CfgIfOutcome::Matched(items) => scan_items_scoped(scope, &items, inv, stack),
+        facts::CfgIfOutcome::NoneMatched => {}
+        facts::CfgIfOutcome::Unavailable(expr) => {
+            if scope.selected {
+                inv.diagnostics.push(Diagnostic::at(
+                    "cfg-unavailable",
+                    format!("cannot determine {expr} in cfg_if!"),
+                    site(scope.root, scope.path, item.span()),
+                ));
+            }
+        }
+        facts::CfgIfOutcome::Unparsed => {
+            if scope.selected {
+                inv.diagnostics.push(Diagnostic::at(
+                    "macro-unavailable",
+                    "cfg_if! could not be parsed as item branches; source analysis is incomplete",
+                    site(scope.root, scope.path, item.span()),
+                ));
+            }
+        }
+    }
+}
+
+fn scan_cfg_wrapper_macro(
+    scope: &ScanScope<'_>,
+    item: &syn::ItemMacro,
+    attrs: &[syn::Attribute],
+    inv: &mut Inventory,
+    stack: &mut BTreeSet<PathBuf>,
+) {
+    match facts::cfg_active(attrs, scope.features, scope.target_triple, scope.is_test) {
+        Ok(true) => {
+            if let Ok(parsed) = syn::parse2::<syn::File>(item.mac.tokens.clone()) {
+                scan_items_scoped(scope, &parsed.items, inv, stack);
+            }
+        }
+        Ok(false) => {}
+        Err(expr) => {
+            if scope.selected {
+                inv.diagnostics.push(Diagnostic::at(
+                    "cfg-unavailable",
+                    format!("cannot determine {expr} for cfg wrapper macro"),
+                    site(scope.root, scope.path, item.span()),
+                ));
+            }
+        }
     }
 }
 
