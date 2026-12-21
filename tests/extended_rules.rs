@@ -211,12 +211,12 @@ mod domain {
 fn ambient_global_state_flags_library_and_exempts_allowed_modules() {
     let fixture = project(
         r#"
-use std::sync::OnceLock;
 pub mod service {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<String> = OnceLock::new();
+    use std::sync::{LazyLock, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<String>> = OnceLock::new();
+    static IMMUTABLE_CACHE: LazyLock<String> = LazyLock::new(String::new);
     pub fn read_env() -> Option<String> {
-        let _ = &CACHE;
+        let _ = (&CACHE, &IMMUTABLE_CACHE);
         std::env::var("TOKEN").ok()
     }
 }
@@ -726,4 +726,56 @@ pub mod sub {
             .iter()
             .any(|h| h["evidence"]["hazard_kind"] == "cwd-mutation")
     );
+}
+
+#[test]
+fn field_test_regressions_reexport_loop_kleene_cfg_and_safety_docs() {
+    let fixture = project(
+        r#"
+mod serve { pub fn serve() {} }
+pub use self::serve::serve;
+#[cfg(any(feature = "extra", unknown_build_cfg))]
+#[cfg_attr(docsrs, doc(cfg(feature = "extra")))]
+pub fn kleene_ok() {}
+#[cfg(not(feature = "std"))]
+pub fn nostd_ok() {}
+#[cfg(not(feature = "extra"))]
+macro_rules! noop_log { ($($t:tt)*) => {}; }
+/// # Safety
+/// Caller upholds invariants.
+pub unsafe fn doc_safety_ok() {}
+pub fn multi_line_safety_ok(p: *const u8) -> u8 {
+    // Safety:
+    // line 1
+    // line 2
+    // line 3
+    // line 4
+    // line 5
+    unsafe { *p }
+}
+pub mod sealed { pub trait Sealed {} }
+pub trait Ext: sealed::Sealed {
+    fn m1(&self); fn m2(&self); fn m3(&self); fn m4(&self); fn m5(&self);
+    fn m6(&self); fn m7(&self); fn m8(&self); fn m9(&self); fn m10(&self);
+}
+mod private_mod {
+    pub struct Hidden { pub field: u8 }
+    impl Hidden { pub fn parse(v: u8) -> Result<Self, ()> { Ok(Self { field: v }) } }
+}
+pub struct Owner;
+impl Owner {
+    pub fn finish(self) { self.finish_inner(); }
+    fn finish_inner(&self) {}
+}
+"#,
+        "[analysis]\nfeatures = [\"extra\"]\n",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 0);
+    assert!(findings(&records, "unsafe-outside-allowed-modules").is_empty());
+    assert!(findings(&records, "non-additive-feature").is_empty());
+    assert!(findings(&records, "kitchen-sink-trait").is_empty());
+    assert!(findings(&records, "invariant-bypass-pub-fields").is_empty());
+    assert!(findings(&records, "pass-through-wrapper").is_empty());
+    assert_eq!(records.last().unwrap()["diagnostics"], 0);
 }

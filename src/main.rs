@@ -116,15 +116,8 @@ fn check(
     no_default_features: bool,
 ) -> i32 {
     let mut diagnostics = Vec::new();
-    let cwd = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            diagnostics.push(Diagnostic::new("working-directory", e.to_string(), None));
-            return print_report(format, &[], &diagnostics, &empty_context(), None);
-        }
-    };
-    let (manifest, root) = match discover_workspace(&cwd, paths) {
-        Ok(data) => data,
+    let (cwd, manifest, root) = match prepare_workspace(paths) {
+        Ok(ws) => ws,
         Err(d) => {
             diagnostics.push(d);
             return print_report(format, &[], &diagnostics, &empty_context(), None);
@@ -147,20 +140,54 @@ fn check(
         ));
         return print_report(format, &[], &diagnostics, &context, None);
     }
-    let mut inventory =
-        match scan_selected_workspace(&manifest, &cwd, paths, jobs, &context, &mut diagnostics) {
-            Ok(inventory) => inventory,
-            Err(d) => {
-                diagnostics.push(d);
-                return print_report(format, &[], &diagnostics, &context, None);
-            }
-        };
-    complete_context(&mut context, &inventory);
-    validate_selected_sources(&cwd, paths, &inventory, &mut diagnostics);
-    validate_policy_symbols(&config, &inventory, &mut diagnostics);
+    let mut inventory = match scan_selected_workspace(
+        &manifest,
+        &cwd,
+        paths,
+        jobs,
+        &context,
+        &config,
+        &mut diagnostics,
+    ) {
+        Ok(inventory) => inventory,
+        Err(d) => {
+            diagnostics.push(d);
+            return print_report(format, &[], &diagnostics, &context, None);
+        }
+    };
+    finalize_check(
+        format,
+        &cwd,
+        paths,
+        &config,
+        &mut context,
+        &mut inventory,
+        &mut diagnostics,
+    )
+}
+
+fn prepare_workspace(paths: &[PathBuf]) -> Result<(PathBuf, PathBuf, PathBuf), Diagnostic> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| Diagnostic::new("working-directory", e.to_string(), None))?;
+    let (manifest, root) = discover_workspace(&cwd, paths)?;
+    Ok((cwd, manifest, root))
+}
+
+fn finalize_check(
+    format: &str,
+    cwd: &Path,
+    paths: &[PathBuf],
+    config: &Config,
+    context: &mut Context,
+    inventory: &mut source::Inventory,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> i32 {
+    complete_context(context, inventory);
+    validate_selected_sources(cwd, paths, inventory, diagnostics);
+    validate_policy_symbols(config, inventory, diagnostics);
     diagnostics.append(&mut inventory.diagnostics);
-    let (findings, structure) = rules::evaluate_with_structure(&inventory, &config, &context);
-    print_report(format, &findings, &diagnostics, &context, Some(&structure))
+    let (findings, structure) = rules::evaluate_with_structure(inventory, config, context);
+    print_report(format, &findings, diagnostics, context, Some(&structure))
 }
 
 fn read_config(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Config {
@@ -179,6 +206,7 @@ fn scan_selected_workspace(
     paths: &[PathBuf],
     jobs: usize,
     context: &Context,
+    config: &Config,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<source::Inventory, Diagnostic> {
     let (root, metadata) = source::cargo_inventory(
@@ -199,6 +227,7 @@ fn scan_selected_workspace(
         &context.features,
         jobs.max(1),
         &context.target,
+        &config.review().allowed_macros,
     ))
 }
 

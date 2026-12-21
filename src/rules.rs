@@ -151,16 +151,24 @@ fn alias_resolved_path(import: &Import, aliases: &AliasMap) -> String {
 fn resolved_import_path(import: &Import, aliases: &AliasMap, reexports: &ReexportMap) -> String {
     let mut path = alias_resolved_path(import, aliases);
     let mut seen = BTreeSet::new();
-    while seen.insert(path.clone()) {
+    let mut applied = BTreeSet::new();
+    for _ in 0..32 {
+        if !seen.insert(path.clone()) {
+            break;
+        }
         let replacement = reexports
             .iter()
             .filter(|((target, exported), destinations)| {
-                *target == import.target && prefix(exported, &path, "::") && destinations.len() == 1
+                *target == import.target
+                    && !applied.contains(exported.as_str())
+                    && prefix(exported, &path, "::")
+                    && destinations.len() == 1
             })
             .max_by_key(|((_, exported), _)| exported.len());
         let Some(((_, exported), destinations)) = replacement else {
             break;
         };
+        applied.insert(exported.as_str());
         let next = format!("{}{}", destinations[0], &path[exported.len()..]);
         if seen.contains(&next) {
             break;
@@ -291,12 +299,9 @@ fn imports(
             continue;
         };
         let pre_reexport = alias_resolved_path(import, &aliases);
-        let path = resolved_import_path(import, &aliases, &reexports);
-        if !names.contains(path.as_str())
-            && !inv.symbols.contains(&(import.target.clone(), path.clone()))
-        {
+        let Some(path) = resolve_internal_import(import, &aliases, &reexports, names, inv) else {
             continue;
-        }
+        };
         let Some(destination) = names
             .iter()
             .filter(|name| prefix(name, &path, "::"))
@@ -315,6 +320,34 @@ fn imports(
         }
     }
     edges
+}
+
+fn resolve_internal_import(
+    import: &Import,
+    aliases: &AliasMap,
+    reexports: &ReexportMap,
+    names: &BTreeSet<&str>,
+    inv: &Inventory,
+) -> Option<String> {
+    let path = resolved_import_path(import, aliases, reexports);
+    if names.contains(path.as_str()) || inv.symbols.contains(&(import.target.clone(), path.clone()))
+    {
+        return Some(path);
+    }
+    if !import.raw.starts_with("crate::")
+        && !import.raw.starts_with("self::")
+        && !import.raw.starts_with("super::")
+    {
+        let child = format!("{}::{path}", import.from);
+        if names.contains(child.as_str())
+            || inv
+                .symbols
+                .contains(&(import.target.clone(), child.clone()))
+        {
+            return Some(child);
+        }
+    }
+    None
 }
 
 fn cycles(edges: &[Edge], config: &Config, context: &Context, out: &mut Vec<Finding>) {
@@ -898,7 +931,8 @@ fn forwarded_callee(f: &Function, statement: &syn::Stmt, inv: &Inventory) -> Opt
                 .flatten()
         }
         syn::Expr::MethodCall(call) => {
-            if !matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"))
+            if call.turbofish.is_some()
+                || !matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"))
                 || f.params.first().is_none_or(|name| name != "self")
             {
                 return None;
@@ -913,8 +947,13 @@ fn forwarded_callee(f: &Function, statement: &syn::Stmt, inv: &Inventory) -> Opt
             }
             let owner = f.name.rsplit_once("::")?.0;
             let candidate = format!("{owner}::{}", call.method);
-            (candidate != f.name && inv.functions.iter().any(|other| other.name == candidate))
-                .then_some(candidate)
+            (candidate != f.name
+                && inv.functions.iter().any(|other| {
+                    other.name == candidate
+                        && other.is_public
+                        && other.receiver_kind == f.receiver_kind
+                }))
+            .then_some(candidate)
         }
         _ => None,
     }
@@ -924,6 +963,14 @@ fn resolved_callee(f: &Function, call: &syn::ExprCall, inv: &Inventory) -> Optio
     let syn::Expr::Path(path) = &*call.func else {
         return None;
     };
+    if path
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| !matches!(seg.arguments, syn::PathArguments::None))
+    {
+        return None;
+    }
     let written = path
         .path
         .segments
@@ -942,8 +989,12 @@ fn resolved_callee(f: &Function, call: &syn::ExprCall, inv: &Inventory) -> Optio
     } else {
         format!("{owner}::{written}")
     };
-    (candidate != f.name && inv.functions.iter().any(|other| other.name == candidate))
-        .then_some(candidate)
+    (candidate != f.name
+        && inv
+            .functions
+            .iter()
+            .any(|other| other.name == candidate && other.is_public))
+    .then_some(candidate)
 }
 
 fn returns_string_result(output: &syn::ReturnType) -> bool {

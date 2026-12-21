@@ -402,6 +402,8 @@ pub struct Review {
     pub internal_modules: Vec<String>,
     #[serde(default)]
     pub unsafe_allowed_modules: Vec<String>,
+    #[serde(default)]
+    pub allowed_macros: Vec<String>,
     pub module_hub_fan_in: Option<usize>,
     pub module_hub_fan_out: Option<usize>,
     pub kitchen_sink_trait_methods: Option<usize>,

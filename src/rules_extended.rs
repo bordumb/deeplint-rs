@@ -549,7 +549,7 @@ fn invariant_bypass_pub_fields(
     for s in inv
         .structs
         .iter()
-        .filter(|s| s.selected && s.is_public && !s.is_test && !s.pub_fields.is_empty())
+        .filter(|s| s.selected && s.is_externally_visible && !s.is_test && !s.pub_fields.is_empty())
     {
         let Some(methods) = validators.get(&(s.module.as_str(), s.name.as_str())) else {
             continue;
@@ -594,7 +594,7 @@ fn overbroad_pub_visibility(
             .internal_modules
             .iter()
             .any(|m| prefix(m, &item.module, "::"));
-        let reason = if !item.is_library {
+        let reason = if item.is_bin && !item.is_library {
             if lib_sites.contains(&(item.site.path.as_str(), item.site.line, item.kind)) {
                 continue;
             }
@@ -653,7 +653,9 @@ fn non_additive_features(
     out: &mut Vec<Finding>,
 ) {
     let mut seen_neg = BTreeSet::new();
-    for fc in inv.feature_cfgs.iter().filter(|f| f.selected && f.negated) {
+    for fc in inv.feature_cfgs.iter().filter(|f| {
+        f.selected && f.negated && !f.is_non_prod && !f.is_noop_macro && f.feature != "std"
+    }) {
         if !seen_neg.insert((&fc.module, &fc.feature)) {
             continue;
         }
@@ -671,7 +673,11 @@ fn non_additive_features(
         );
     }
     let mut seen_excl = BTreeSet::new();
-    for eg in inv.exclusive_feature_guards.iter().filter(|e| e.selected) {
+    for eg in inv
+        .exclusive_feature_guards
+        .iter()
+        .filter(|e| e.selected && !e.is_non_prod)
+    {
         if !seen_excl.insert((&eg.module, &eg.features)) {
             continue;
         }
@@ -777,17 +783,26 @@ fn cross_member_dep_drift(
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
-    let mut by_dep: BTreeMap<&str, Vec<(&crate::source::Package, &crate::source::Dependency)>> =
-        BTreeMap::new();
+    if inv.packages.len() < 2 {
+        return;
+    }
+    let mut by_dep: BTreeMap<
+        (&str, &str),
+        Vec<(&crate::source::Package, &crate::source::Dependency)>,
+    > = BTreeMap::new();
     for pkg in &inv.packages {
         for dep in &pkg.dependencies {
             by_dep
-                .entry(dep.name.as_str())
+                .entry((dep.name.as_str(), dep.kind.as_str()))
                 .or_default()
                 .push((pkg, dep));
         }
     }
-    for (dep_name, entries) in by_dep {
+    for ((dep_name, _), entries) in by_dep {
+        let distinct_pkgs: BTreeSet<&str> = entries.iter().map(|(p, _)| p.name.as_str()).collect();
+        if distinct_pkgs.len() < 2 {
+            continue;
+        }
         emit_version_drift(dep_name, &entries, config, context, out);
         emit_default_features_drift(dep_name, &entries, config, context, out);
     }
@@ -866,8 +881,11 @@ fn opaque_library_errors(
     for f in inv
         .functions
         .iter()
-        .filter(|f| f.selected && f.is_public && f.is_library && !f.is_test)
+        .filter(|f| f.selected && f.is_public && f.is_library && !f.is_test && !f.is_doc_hidden)
     {
+        if prefix("anyhow", &f.module, "::") {
+            continue;
+        }
         let Some(kind) = opaque_error_kind(f, aliases) else {
             continue;
         };
@@ -1111,20 +1129,22 @@ impl<'ast> Visit<'ast> for DiscardedResultCollector<'_> {
 }
 
 fn unsafe_containment(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let enforce_modules = !config.review.unsafe_allowed_modules.is_empty();
     let mut reported = BTreeSet::new();
     for u in inv.unsafe_sites.iter().filter(|u| u.selected && !u.is_test) {
-        let allowed = config
-            .review
-            .unsafe_allowed_modules
-            .iter()
-            .any(|m| prefix(m, &u.module, "::"));
-        if allowed && u.has_safety_comment {
+        let outside = enforce_modules
+            && !config
+                .review
+                .unsafe_allowed_modules
+                .iter()
+                .any(|m| prefix(m, &u.module, "::"));
+        if !outside && u.has_safety_comment {
             continue;
         }
         if !reported.insert((&u.owner, u.kind)) {
             continue;
         }
-        let reason = match (!allowed, !u.has_safety_comment) {
+        let reason = match (outside, !u.has_safety_comment) {
             (true, true) => {
                 "outside unsafe_allowed_modules and missing adjacent // SAFETY: comment"
             }
@@ -1142,7 +1162,7 @@ fn unsafe_containment(inv: &Inventory, config: &Config, context: &Context, out: 
                 "{} uses {} ({}). Quarantine unsafe code into an allowed module and document the upheld safety invariant; retain if this module owns the low-level boundary.",
                 u.owner, u.kind, reason
             ),
-            json!({"owner":u.owner,"module":u.module,"kind":u.kind,"outside_allowed_modules":!allowed,"has_safety_comment":u.has_safety_comment}),
+            json!({"owner":u.owner,"module":u.module,"kind":u.kind,"outside_allowed_modules":outside,"has_safety_comment":u.has_safety_comment}),
         );
     }
 }
@@ -1247,7 +1267,7 @@ fn kitchen_sink_traits(
     out: &mut Vec<Finding>,
 ) {
     let threshold = config.review.kitchen_sink_trait_methods.unwrap_or(10);
-    for t in inv.traits.iter().filter(|t| t.selected) {
+    for t in inv.traits.iter().filter(|t| t.selected && !t.is_sealed) {
         if t.required_methods.len() < threshold {
             continue;
         }

@@ -53,6 +53,7 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces 
 ambient_allowed_modules = ["shop::bootstrap"]
 internal_modules = ["shop::internal"]
 unsafe_allowed_modules = ["shop::ffi"]
+allowed_macros = ["bitflags", "delegate_iterator"]
 module_hub_fan_in = 4
 module_hub_fan_out = 4
 kitchen_sink_trait_methods = 10

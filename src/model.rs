@@ -92,6 +92,18 @@ impl Diagnostic {
             column: None,
         }
     }
+
+    pub fn at(code: impl Into<String>, message: impl Into<String>, site: Site) -> Self {
+        Self {
+            schema_version: 1,
+            record_type: "diagnostic",
+            code: code.into(),
+            message: message.into().into_boxed_str(),
+            path: Some(site.path.into_boxed_str()),
+            line: Some(site.line),
+            column: Some(site.column),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +134,13 @@ pub struct Import {
     pub selected: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiverKind {
+    Value,
+    Ref,
+    RefMut,
+}
+
 #[derive(Clone)]
 pub struct Function {
     pub name: String,
@@ -130,9 +149,11 @@ pub struct Function {
     pub site: Site,
     pub end_line: usize,
     pub is_public: bool,
+    pub is_doc_hidden: bool,
     pub is_library: bool,
     pub is_test: bool,
     pub is_async: bool,
+    pub receiver_kind: Option<ReceiverKind>,
     pub params: Vec<String>,
     pub param_types: Vec<String>,
     pub return_type_paths: Vec<String>,
@@ -154,6 +175,7 @@ pub struct StructFact {
     pub target: String,
     pub site: Site,
     pub is_public: bool,
+    pub is_externally_visible: bool,
     pub is_test: bool,
     pub status_field: Option<String>,
     pub option_fields: Vec<String>,
@@ -178,6 +200,7 @@ pub struct PublicItemFact {
     pub kind: &'static str,
     pub site: Site,
     pub is_library: bool,
+    pub is_bin: bool,
     pub is_test: bool,
     pub is_ffi: bool,
     pub selected: bool,
@@ -190,6 +213,7 @@ pub struct TraitFact {
     pub site: Site,
     pub required_methods: Vec<String>,
     pub total_methods: usize,
+    pub is_sealed: bool,
     pub selected: bool,
 }
 
@@ -218,6 +242,8 @@ pub struct FeatureCfgFact {
     pub module: String,
     pub feature: String,
     pub negated: bool,
+    pub is_non_prod: bool,
+    pub is_noop_macro: bool,
     pub site: Site,
     pub selected: bool,
 }
@@ -226,6 +252,7 @@ pub struct FeatureCfgFact {
 pub struct ExclusiveFeatureGuard {
     pub module: String,
     pub features: Vec<String>,
+    pub is_non_prod: bool,
     pub site: Site,
     pub selected: bool,
 }

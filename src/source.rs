@@ -10,7 +10,6 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use syn::parse::Parser;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
@@ -67,7 +66,9 @@ struct ScanTarget {
     name: String,
     key: String,
     is_library: bool,
+    is_bin: bool,
     is_test: bool,
+    is_non_prod: bool,
     selected: bool,
     features: Vec<String>,
 }
@@ -116,6 +117,7 @@ pub fn scan(
     features: &[String],
     jobs: usize,
     target_triple: &str,
+    allowed_macros: &[String],
 ) -> Inventory {
     let mut inventory = Inventory {
         workspace_dependencies: facts::workspace_root_dependencies(root),
@@ -157,6 +159,7 @@ pub fn scan(
             selections,
             target,
             target_triple,
+            allowed_macros,
             content,
             &mut inventory,
         );
@@ -363,24 +366,46 @@ fn register_targets(
         {
             continue;
         }
-        let selected = selected(discovery.root, &path, discovery.selections);
-        if selected {
+        let is_selected = selected(discovery.root, &path, discovery.selections);
+        if is_selected {
             sink.inventory
                 .target_kinds
                 .extend(kinds.iter().map(|kind| (*kind).to_string()));
         }
-        sink.targets.push(ScanTarget {
+        sink.targets.push(build_scan_target(
             path,
-            package_name: name.to_string(),
-            name: target_name.clone(),
-            key: format!("{name}:{}:{target_name}", kinds.join("+")),
-            is_library: kinds
-                .iter()
-                .any(|kind| matches!(*kind, "lib" | "rlib" | "dylib" | "proc-macro")),
-            is_test: kinds.contains(&"test"),
-            selected,
-            features: active.to_vec(),
-        });
+            name,
+            target_name,
+            &kinds,
+            is_selected,
+            active,
+        ));
+    }
+}
+
+fn build_scan_target(
+    path: PathBuf,
+    package_name: &str,
+    target_name: String,
+    kinds: &[&str],
+    selected: bool,
+    active: &[String],
+) -> ScanTarget {
+    ScanTarget {
+        path,
+        package_name: package_name.to_string(),
+        key: format!("{package_name}:{}:{target_name}", kinds.join("+")),
+        name: target_name,
+        is_library: kinds
+            .iter()
+            .any(|kind| matches!(*kind, "lib" | "rlib" | "dylib" | "proc-macro")),
+        is_bin: kinds.contains(&"bin"),
+        is_test: kinds.contains(&"test"),
+        is_non_prod: kinds
+            .iter()
+            .any(|kind| matches!(*kind, "test" | "example" | "bench")),
+        selected,
+        features: active.to_vec(),
     }
 }
 
@@ -414,6 +439,7 @@ fn collect_target(
     selections: &[PathBuf],
     target: &ScanTarget,
     target_triple: &str,
+    allowed_macros: &[String],
     content: std::io::Result<String>,
     inventory: &mut Inventory,
 ) {
@@ -423,12 +449,17 @@ fn collect_target(
         package: &target.package_name,
         target: &target.key,
         is_library: target.is_library,
+        is_bin: target.is_bin,
         is_test: target.is_test,
+        is_non_prod: target.is_non_prod,
+        module_is_public: true,
+        module_is_doc_hidden: false,
         selected: target.selected,
         is_root: true,
         selections,
         features: &target.features,
         target_triple,
+        allowed_macros,
     };
     scan_file(
         &cfg,
@@ -564,12 +595,17 @@ struct FileScanConfig<'a> {
     package: &'a str,
     target: &'a str,
     is_library: bool,
+    is_bin: bool,
     is_test: bool,
+    is_non_prod: bool,
+    module_is_public: bool,
+    module_is_doc_hidden: bool,
     selected: bool,
     is_root: bool,
     selections: &'a [PathBuf],
     features: &'a [String],
     target_triple: &'a str,
+    allowed_macros: &'a [String],
 }
 
 fn scan_file(
@@ -583,11 +619,7 @@ fn scan_file(
     if !stack.insert(path.to_path_buf()) {
         return;
     }
-    let rel_path = path
-        .strip_prefix(cfg.root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel_path = facts::normalize_rel_path(cfg.root, path);
     inv.modules.push(Module {
         name: module.to_string(),
         target: cfg.target.to_string(),
@@ -613,11 +645,16 @@ fn scan_file(
         module,
         target: cfg.target,
         is_library: cfg.is_library,
+        is_bin: cfg.is_bin,
         is_test: cfg.is_test,
+        is_non_prod: cfg.is_non_prod,
+        module_is_public: cfg.module_is_public,
+        module_is_doc_hidden: cfg.module_is_doc_hidden,
         selected: cfg.selected,
         selections: cfg.selections,
         features: cfg.features,
         target_triple: cfg.target_triple,
+        allowed_macros: cfg.allowed_macros,
         lines: &lines,
     };
     scan_items_scoped(&scope, &ast.items, inv, stack);
@@ -673,11 +710,16 @@ struct ScanScope<'a> {
     module: &'a str,
     target: &'a str,
     is_library: bool,
+    is_bin: bool,
     is_test: bool,
+    is_non_prod: bool,
+    module_is_public: bool,
+    module_is_doc_hidden: bool,
     selected: bool,
     selections: &'a [PathBuf],
     features: &'a [String],
     target_triple: &'a str,
+    allowed_macros: &'a [String],
     lines: &'a [&'a str],
 }
 
@@ -690,8 +732,12 @@ impl<'a> ScanScope<'a> {
             module: self.module,
             target: self.target,
             is_library: self.is_library,
+            is_bin: self.is_bin,
             is_test: self.is_test,
+            is_non_prod: self.is_non_prod,
             selected: self.selected,
+            features: self.features,
+            target_triple: self.target_triple,
             lines: self.lines,
         }
     }
@@ -704,14 +750,14 @@ fn active_source(
     label: &str,
     inv: &mut Inventory,
 ) -> bool {
-    match cfg_active(attrs, scope.features, scope.target_triple, scope.is_test) {
-        Some(active) => active,
-        None => {
+    match facts::cfg_active(attrs, scope.features, scope.target_triple, scope.is_test) {
+        Ok(active) => active,
+        Err(expr) => {
             if scope.selected {
-                inv.diagnostics.push(Diagnostic::new(
+                inv.diagnostics.push(Diagnostic::at(
                     "cfg-unavailable",
-                    format!("cannot determine cfg for this {label}"),
-                    Some(site(scope.root, scope.path, span).path),
+                    format!("cannot determine {expr} for this {label}"),
+                    site(scope.root, scope.path, span),
                 ));
             }
             false
@@ -765,16 +811,15 @@ fn collect_item_cfg_facts(
     attrs: &[syn::Attribute],
     inv: &mut Inventory,
 ) {
-    facts::collect_feature_cfgs(&scope.fact_ctx(), attrs, &mut inv.feature_cfgs);
+    let ctx = scope.fact_ctx();
+    facts::collect_feature_cfgs(
+        &ctx,
+        attrs,
+        facts::is_noop_macro_item(item),
+        &mut inv.feature_cfgs,
+    );
     if let syn::Item::Macro(mac) = item {
-        facts::collect_exclusive_compile_error(
-            scope.root,
-            scope.path,
-            scope.module,
-            mac,
-            scope.selected,
-            &mut inv.exclusive_feature_guards,
-        );
+        facts::collect_exclusive_compile_error(&ctx, mac, &mut inv.exclusive_feature_guards);
     }
 }
 
@@ -903,6 +948,7 @@ fn scan_free_fn(scope: &ScanScope<'_>, function_item: &syn::ItemFn, inv: &mut In
         &function_item.sig,
         &function_item.block,
         is_pub,
+        scope.module_is_doc_hidden || facts::is_doc_hidden(&function_item.attrs),
         inv,
     );
 }
@@ -925,6 +971,8 @@ fn scan_module(
         false,
         inv,
     );
+    let child_public = scope.module_is_public && matches!(item.vis, syn::Visibility::Public(_));
+    let child_doc_hidden = scope.module_is_doc_hidden || facts::is_doc_hidden(&item.attrs);
     if let Some((_, contents)) = &item.content {
         inv.modules.push(Module {
             name: child.clone(),
@@ -937,6 +985,8 @@ fn scan_module(
         let child_scope = ScanScope {
             module_dir: &child_dir,
             module: &child,
+            module_is_public: child_public,
+            module_is_doc_hidden: child_doc_hidden,
             ..*scope
         };
         scan_items_scoped(&child_scope, contents, inv, stack);
@@ -947,12 +997,17 @@ fn scan_module(
             package: scope.package,
             target: scope.target,
             is_library: scope.is_library,
+            is_bin: scope.is_bin,
             is_test: scope.is_test,
+            is_non_prod: scope.is_non_prod,
+            module_is_public: child_public,
+            module_is_doc_hidden: child_doc_hidden,
             selected: selected(scope.root, &file, scope.selections),
             is_root: false,
             selections: scope.selections,
             features: scope.features,
             target_triple: scope.target_triple,
+            allowed_macros: scope.allowed_macros,
         };
         scan_file(&cfg, &file, &child, None, inv, stack);
     }
@@ -981,6 +1036,7 @@ fn record_function(
     sig: &syn::Signature,
     body: &syn::Block,
     is_public: bool,
+    is_doc_hidden: bool,
     inv: &mut Inventory,
 ) {
     let qualified = format!("{owner}::{}", sig.ident);
@@ -995,8 +1051,9 @@ fn record_function(
     );
     record_function_unsafe(scope, &qualified, sig, body, inv);
     let ctx = scope.fact_ctx();
+    facts::collect_block_ambient_statics(&ctx, body, &mut inv.ambient_statics);
     inv.functions
-        .push(function(&ctx, owner, sig, body, is_public));
+        .push(function(&ctx, owner, sig, body, is_public, is_doc_hidden));
     collect_nested_functions(
         &ctx,
         &qualified,
@@ -1019,9 +1076,9 @@ fn record_function_unsafe(
             owner: qualified.to_string(),
             module: scope.module.to_string(),
             kind: "unsafe-fn",
-            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line),
+            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line, true),
             site: loc,
-            is_test: scope.is_test,
+            is_test: scope.is_non_prod,
             selected: scope.selected,
         });
     }
@@ -1040,17 +1097,26 @@ fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
             owner: owner.clone(),
             module: scope.module.to_string(),
             kind: "unsafe-impl",
-            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line),
+            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line, true),
             site: loc,
-            is_test: scope.is_test,
+            is_test: scope.is_non_prod,
             selected: scope.selected,
         });
     }
     facts::collect_trait_validator(scope.module, scope.selected, item, &mut inv.validators);
     let base_ty = facts::impl_base_ty(item);
+    let impl_hidden = scope.module_is_doc_hidden || facts::is_doc_hidden(&item.attrs);
     for member in &item.items {
         if let syn::ImplItem::Fn(method) = member {
-            scan_impl_method(scope, &owner, &base_ty, item.trait_.is_none(), method, inv);
+            scan_impl_method(
+                scope,
+                &owner,
+                &base_ty,
+                item.trait_.is_none(),
+                impl_hidden,
+                method,
+                inv,
+            );
         }
     }
 }
@@ -1060,11 +1126,12 @@ fn scan_impl_method(
     owner: &str,
     base_ty: &str,
     is_inherent: bool,
+    impl_hidden: bool,
     method: &syn::ImplItemFn,
     inv: &mut Inventory,
 ) {
     let ctx = scope.fact_ctx();
-    facts::collect_feature_cfgs(&ctx, &method.attrs, &mut inv.feature_cfgs);
+    facts::collect_feature_cfgs(&ctx, &method.attrs, false, &mut inv.feature_cfgs);
     if !active_source(scope, &method.attrs, method.span(), "method", inv) {
         return;
     }
@@ -1084,6 +1151,7 @@ fn scan_impl_method(
         &method.sig,
         &method.block,
         matches!(method.vis, syn::Visibility::Public(_)) && is_inherent,
+        impl_hidden || facts::is_doc_hidden(&method.attrs),
         inv,
     );
 }
@@ -1107,9 +1175,9 @@ fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory)
             owner: owner.clone(),
             module: scope.module.to_string(),
             kind: "unsafe-trait",
-            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line),
+            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line, true),
             site: loc,
-            is_test: scope.is_test,
+            is_test: scope.is_non_prod,
             selected: scope.selected,
         });
     }
@@ -1120,6 +1188,7 @@ fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory)
         site: site(scope.root, scope.path, item.span()),
         required_methods,
         total_methods,
+        is_sealed: facts::is_sealed_trait(item),
         selected: scope.selected,
     });
 }
@@ -1136,13 +1205,26 @@ fn scan_trait_methods(
         let syn::TraitItem::Fn(method) = member else {
             continue;
         };
-        facts::collect_feature_cfgs(&scope.fact_ctx(), &method.attrs, &mut inv.feature_cfgs);
+        facts::collect_feature_cfgs(
+            &scope.fact_ctx(),
+            &method.attrs,
+            false,
+            &mut inv.feature_cfgs,
+        );
         if !active_source(scope, &method.attrs, method.span(), "trait method", inv) {
             continue;
         }
         total_methods += 1;
         if let Some(body) = &method.default {
-            record_function(scope, owner, &method.sig, body, true, inv);
+            record_function(
+                scope,
+                owner,
+                &method.sig,
+                body,
+                true,
+                scope.module_is_doc_hidden || facts::is_doc_hidden(&method.attrs),
+                inv,
+            );
         } else {
             required_methods.push(method.sig.ident.to_string());
         }
@@ -1184,7 +1266,8 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
         target: scope.target.to_string(),
         site: site(scope.root, scope.path, item.span()),
         is_public,
-        is_test: scope.is_test,
+        is_externally_visible: is_public && scope.module_is_public,
+        is_test: scope.is_non_prod,
         status_field,
         option_fields,
         pub_fields,
@@ -1194,6 +1277,14 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
 }
 
 fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory) {
+    let full_name = item
+        .mac
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
     let last = item.mac.path.segments.last().map(|s| s.ident.to_string());
     if matches!(last.as_deref(), Some("thread_local" | "lazy_static")) {
         inv.ambient_statics.push(AmbientStaticFact {
@@ -1202,19 +1293,26 @@ fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory)
             kind: format!("{}!", last.as_deref().unwrap_or("macro")),
             site: site(scope.root, scope.path, item.span()),
             is_library: scope.is_library,
-            is_test: scope.is_test,
+            is_test: scope.is_non_prod,
             selected: scope.selected,
         });
         return;
     }
-    if matches!(last.as_deref(), Some("compile_error")) {
+    if matches!(last.as_deref(), Some("compile_error"))
+        || scope
+            .allowed_macros
+            .iter()
+            .any(|allowed| allowed == &full_name || last.as_deref().is_some_and(|l| allowed == l))
+    {
         return;
     }
     if scope.selected && !(item.ident.is_some() && item.mac.path.is_ident("macro_rules")) {
-        inv.diagnostics.push(Diagnostic::new(
+        inv.diagnostics.push(Diagnostic::at(
             "macro-unavailable",
-            "module-level macro may define imports or declarations; source analysis is incomplete",
-            Some(site(scope.root, scope.path, item.span()).path),
+            format!(
+                "module-level macro {full_name}! may define imports or declarations; source analysis is incomplete"
+            ),
+            site(scope.root, scope.path, item.span()),
         ));
     }
 }
@@ -1346,9 +1444,9 @@ impl<'ast> Visit<'ast> for NestedFunctions<'_> {
                 owner: qualified.clone(),
                 module: self.ctx.module.to_string(),
                 kind: "unsafe-fn",
-                has_safety_comment: facts::has_safety_comment(self.ctx.lines, loc.line),
+                has_safety_comment: facts::has_safety_comment(self.ctx.lines, loc.line, true),
                 site: loc,
-                is_test: self.ctx.is_test,
+                is_test: self.ctx.is_non_prod,
                 selected: self.ctx.selected,
             });
         }
@@ -1358,6 +1456,7 @@ impl<'ast> Visit<'ast> for NestedFunctions<'_> {
             &self.owner,
             &item.sig,
             &item.block,
+            false,
             false,
         ));
         let previous = std::mem::replace(&mut self.owner, qualified);
@@ -1401,6 +1500,7 @@ fn function(
     sig: &syn::Signature,
     body: &syn::Block,
     is_public: bool,
+    is_doc_hidden: bool,
 ) -> Function {
     let params = sig
         .inputs
@@ -1435,9 +1535,11 @@ fn function(
                 statement.span().end().line
             }),
         is_public,
+        is_doc_hidden,
         is_library: ctx.is_library,
         is_test: ctx.is_test,
         is_async: sig.asyncness.is_some(),
+        receiver_kind: facts::receiver_kind(sig),
         params,
         param_types,
         return_type_paths,
@@ -1448,123 +1550,7 @@ fn function(
 }
 
 fn site(root: &Path, path: &Path, span: Span) -> Site {
-    let start = span.start();
-    Site {
-        path: path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/"),
-        line: start.line,
-        column: start.column + 1,
-    }
-}
-
-fn cfg_active(
-    attrs: &[syn::Attribute],
-    features: &[String],
-    target_triple: &str,
-    is_test: bool,
-) -> Option<bool> {
-    let mut active = true;
-    for attr in attrs {
-        if attr.path().is_ident("cfg_attr") {
-            return None;
-        }
-        if !attr.path().is_ident("cfg") {
-            continue;
-        }
-        let syn::Meta::List(list) = &attr.meta else {
-            return None;
-        };
-        let expression = syn::parse2::<syn::Meta>(list.tokens.clone()).ok()?;
-        active &= cfg_value(&expression, features, target_triple, is_test)?;
-    }
-    Some(active)
-}
-
-fn cfg_value(
-    meta: &syn::Meta,
-    features: &[String],
-    target_triple: &str,
-    is_test: bool,
-) -> Option<bool> {
-    match meta {
-        syn::Meta::Path(path) if path.is_ident("test") => Some(is_test),
-        syn::Meta::Path(path) if path.is_ident("unix") => target_os(target_triple).map(is_unix),
-        syn::Meta::Path(path) if path.is_ident("windows") => {
-            target_os(target_triple).map(|os| os == "windows")
-        }
-        syn::Meta::NameValue(value) if value.path.is_ident("feature") => {
-            let syn::Expr::Lit(lit) = &value.value else {
-                return None;
-            };
-            let syn::Lit::Str(name) = &lit.lit else {
-                return None;
-            };
-            Some(features.iter().any(|enabled| {
-                enabled == &name.value() || enabled.ends_with(&format!("/{}", name.value()))
-            }))
-        }
-        syn::Meta::NameValue(value)
-            if value.path.is_ident("target_arch") || value.path.is_ident("target_os") =>
-        {
-            let syn::Expr::Lit(lit) = &value.value else {
-                return None;
-            };
-            let syn::Lit::Str(name) = &lit.lit else {
-                return None;
-            };
-            if value.path.is_ident("target_arch") {
-                Some(target_triple.split('-').next() == Some(name.value().as_str()))
-            } else {
-                target_os(target_triple).map(|os| os == name.value())
-            }
-        }
-        syn::Meta::List(list) => {
-            let nested = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
-                .parse2(list.tokens.clone())
-                .ok()?;
-            let values: Vec<bool> = nested
-                .iter()
-                .map(|item| cfg_value(item, features, target_triple, is_test))
-                .collect::<Option<_>>()?;
-            if list.path.is_ident("all") {
-                Some(values.iter().all(|v| *v))
-            } else if list.path.is_ident("any") {
-                Some(values.iter().any(|v| *v))
-            } else if list.path.is_ident("not") && values.len() == 1 {
-                Some(!values[0])
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn target_os(triple: &str) -> Option<&str> {
-    let part = triple.split('-').nth(2)?;
-    Some(match part {
-        "darwin" => "macos",
-        "linux" => "linux",
-        "windows" => "windows",
-        "android" => "android",
-        "ios" => "ios",
-        "freebsd" => "freebsd",
-        "netbsd" => "netbsd",
-        "openbsd" => "openbsd",
-        "wasi" | "wasip1" | "wasip2" => "wasi",
-        "unknown" => "unknown",
-        _ => return None,
-    })
-}
-
-fn is_unix(os: &str) -> bool {
-    matches!(
-        os,
-        "macos" | "linux" | "android" | "ios" | "freebsd" | "netbsd" | "openbsd"
-    )
+    facts::site(root, path, span)
 }
 
 fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {

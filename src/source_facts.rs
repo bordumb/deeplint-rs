@@ -18,48 +18,306 @@ pub(crate) struct FactContext<'a> {
     pub module: &'a str,
     pub target: &'a str,
     pub is_library: bool,
+    pub is_bin: bool,
     pub is_test: bool,
+    pub is_non_prod: bool,
     pub selected: bool,
+    pub features: &'a [String],
+    pub target_triple: &'a str,
     pub lines: &'a [&'a str],
+}
+
+pub(crate) fn normalize_rel_path(root: &Path, path: &Path) -> String {
+    let mut normalized = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+        .strip_prefix(root)
+        .unwrap_or(&normalized)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 pub(crate) fn site(root: &Path, path: &Path, span: Span) -> Site {
     let start = span.start();
     Site {
-        path: path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/"),
+        path: normalize_rel_path(root, path),
         line: start.line,
         column: start.column + 1,
     }
 }
 
-pub(crate) fn has_safety_comment(lines: &[&str], line: usize) -> bool {
+pub(crate) fn has_safety_comment(lines: &[&str], line: usize, allow_doc_header: bool) -> bool {
     if line == 0 || lines.is_empty() {
         return false;
     }
     let idx = line.saturating_sub(1).min(lines.len() - 1);
-    if lines[idx].contains("SAFETY:") {
+    if line_has_safety_marker(lines[idx], allow_doc_header) {
         return true;
     }
-    let start = idx.saturating_sub(4);
-    for cursor in (start..idx).rev() {
+    let mut cursor = idx;
+    while cursor > 0 {
+        cursor -= 1;
         let trimmed = lines[cursor].trim();
-        if trimmed.contains("SAFETY:") {
+        if line_has_safety_marker(trimmed, allow_doc_header) {
             return true;
         }
-        if !trimmed.is_empty()
-            && !trimmed.starts_with("//")
-            && !trimmed.starts_with("/*")
-            && !trimmed.starts_with('*')
-            && !trimmed.starts_with("#[")
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.ends_with("*/")
+            || trimmed.starts_with("#[")
         {
-            break;
+            continue;
         }
+        break;
     }
     false
+}
+
+fn line_has_safety_marker(line: &str, allow_doc_header: bool) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("safety:") || (allow_doc_header && lower.contains("# safety"))
+}
+
+pub(crate) fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("doc")
+            && attr
+                .meta
+                .to_token_stream()
+                .to_string()
+                .replace(' ', "")
+                .contains("hidden")
+    })
+}
+
+pub(crate) fn is_sealed_trait(item: &syn::ItemTrait) -> bool {
+    item.supertraits.iter().any(|bound| {
+        matches!(
+            bound,
+            syn::TypeParamBound::Trait(tb)
+                if tb.path.segments.last().is_some_and(|s| s.ident == "Sealed")
+        )
+    })
+}
+
+pub(crate) fn is_noop_macro_item(item: &syn::Item) -> bool {
+    let syn::Item::Macro(mac) = item else {
+        return false;
+    };
+    if !(mac.ident.is_some() && mac.mac.path.is_ident("macro_rules")) {
+        return false;
+    }
+    let tokens = mac.mac.tokens.to_string().replace(' ', "");
+    tokens.contains("=>{}") || tokens.contains("=>{};")
+}
+
+pub(crate) fn receiver_kind(sig: &syn::Signature) -> Option<crate::model::ReceiverKind> {
+    let syn::FnArg::Receiver(rec) = sig.inputs.first()? else {
+        return None;
+    };
+    Some(if rec.reference.is_some() {
+        if rec.mutability.is_some() {
+            crate::model::ReceiverKind::RefMut
+        } else {
+            crate::model::ReceiverKind::Ref
+        }
+    } else {
+        crate::model::ReceiverKind::Value
+    })
+}
+
+pub(crate) fn cfg_active(
+    attrs: &[syn::Attribute],
+    features: &[String],
+    target_triple: &str,
+    is_test: bool,
+) -> Result<bool, String> {
+    let mut active = true;
+    for attr in attrs {
+        if attr.path().is_ident("cfg_attr") {
+            if is_doc_only_cfg_attr(attr) {
+                continue;
+            }
+            return Err(attr.meta.to_token_stream().to_string());
+        }
+        if !attr.path().is_ident("cfg") {
+            continue;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return Err(attr.meta.to_token_stream().to_string());
+        };
+        let expression = syn::parse2::<syn::Meta>(list.tokens.clone())
+            .map_err(|_| attr.meta.to_token_stream().to_string())?;
+        match cfg_value(&expression, features, target_triple, is_test) {
+            Some(val) => active &= val,
+            None => return Err(attr.meta.to_token_stream().to_string()),
+        }
+    }
+    Ok(active)
+}
+
+fn is_doc_only_cfg_attr(attr: &syn::Attribute) -> bool {
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    let Ok(nested) = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+    else {
+        return false;
+    };
+    nested.len() >= 2
+        && nested
+            .iter()
+            .skip(1)
+            .all(|item| item.path().is_ident("doc") || item.path().is_ident("allow"))
+}
+
+fn cfg_value(
+    meta: &syn::Meta,
+    features: &[String],
+    target_triple: &str,
+    is_test: bool,
+) -> Option<bool> {
+    match meta {
+        syn::Meta::Path(path) if path.is_ident("test") => Some(is_test),
+        syn::Meta::Path(path) if path.is_ident("doctest") => Some(false),
+        syn::Meta::Path(path) if path.is_ident("debug_assertions") => Some(true),
+        syn::Meta::Path(path) if path.is_ident("unix") => target_os(target_triple).map(is_unix),
+        syn::Meta::Path(path) if path.is_ident("windows") => {
+            target_os(target_triple).map(|os| os == "windows")
+        }
+        syn::Meta::NameValue(value) => cfg_name_value(value, features, target_triple),
+        syn::Meta::List(list) => cfg_list_value(list, features, target_triple, is_test),
+        _ => None,
+    }
+}
+
+fn cfg_name_value(
+    value: &syn::MetaNameValue,
+    features: &[String],
+    target_triple: &str,
+) -> Option<bool> {
+    let syn::Expr::Lit(lit) = &value.value else {
+        return None;
+    };
+    let syn::Lit::Str(name) = &lit.lit else {
+        return None;
+    };
+    let expected = name.value();
+    if value.path.is_ident("feature") {
+        Some(
+            features
+                .iter()
+                .any(|enabled| enabled == &expected || enabled.ends_with(&format!("/{expected}"))),
+        )
+    } else if value.path.is_ident("target_arch") {
+        Some(target_triple.split('-').next() == Some(expected.as_str()))
+    } else if value.path.is_ident("target_os") {
+        target_os(target_triple).map(|os| os == expected)
+    } else if value.path.is_ident("target_pointer_width") {
+        target_pointer_width(target_triple).map(|w| w == expected)
+    } else if value.path.is_ident("target_env") {
+        target_env(target_triple).map(|e| e == expected)
+    } else {
+        None
+    }
+}
+
+fn cfg_list_value(
+    list: &syn::MetaList,
+    features: &[String],
+    target_triple: &str,
+    is_test: bool,
+) -> Option<bool> {
+    let nested = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+        .ok()?;
+    let values: Vec<Option<bool>> = nested
+        .iter()
+        .map(|item| cfg_value(item, features, target_triple, is_test))
+        .collect();
+    if list.path.is_ident("all") {
+        if values.contains(&Some(false)) {
+            Some(false)
+        } else if values.iter().all(|v| *v == Some(true)) {
+            Some(true)
+        } else {
+            None
+        }
+    } else if list.path.is_ident("any") {
+        if values.contains(&Some(true)) {
+            Some(true)
+        } else if values.iter().all(|v| *v == Some(false)) {
+            Some(false)
+        } else {
+            None
+        }
+    } else if list.path.is_ident("not") && values.len() == 1 {
+        values[0].map(|v| !v)
+    } else {
+        None
+    }
+}
+
+fn target_os(triple: &str) -> Option<&str> {
+    let part = triple.split('-').nth(2)?;
+    Some(match part {
+        "darwin" => "macos",
+        "linux" => "linux",
+        "windows" => "windows",
+        "android" => "android",
+        "ios" => "ios",
+        "freebsd" => "freebsd",
+        "netbsd" => "netbsd",
+        "openbsd" => "openbsd",
+        "wasi" | "wasip1" | "wasip2" => "wasi",
+        "unknown" => "unknown",
+        _ => return None,
+    })
+}
+
+fn target_pointer_width(triple: &str) -> Option<&str> {
+    let arch = triple.split('-').next()?;
+    match arch {
+        "x86_64" | "aarch64" | "riscv64" | "powerpc64" | "powerpc64le" | "s390x" | "wasm64" => {
+            Some("64")
+        }
+        "i686" | "i586" | "i386" | "arm" | "armv7" | "wasm32" | "riscv32" => Some("32"),
+        _ => None,
+    }
+}
+
+fn target_env(triple: &str) -> Option<&str> {
+    if let Some(env) = triple.split('-').nth(3) {
+        return Some(match env {
+            "gnu" | "gnueabi" | "gnueabihf" => "gnu",
+            "musl" | "musleabi" | "musleabihf" => "musl",
+            "msvc" => "msvc",
+            "sgx" => "sgx",
+            _ => return None,
+        });
+    }
+    match target_os(triple)? {
+        "macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "wasi" | "unknown" => Some(""),
+        _ => None,
+    }
+}
+
+fn is_unix(os: &str) -> bool {
+    matches!(
+        os,
+        "macos" | "linux" | "android" | "ios" | "freebsd" | "netbsd" | "openbsd"
+    )
 }
 
 pub(crate) fn extract_type_paths(ty: &syn::Type) -> Vec<String> {
@@ -232,6 +490,7 @@ pub(crate) fn record_public_item(
         kind,
         site: site(ctx.root, ctx.path, span),
         is_library: ctx.is_library,
+        is_bin: ctx.is_bin,
         is_test: ctx.is_test,
         is_ffi,
         selected: ctx.selected,
@@ -248,7 +507,7 @@ pub(crate) fn collect_allow_attrs(
             out.push(AllowAttrFact {
                 module: ctx.module.to_string(),
                 site: site(ctx.root, ctx.path, attr.span()),
-                is_test: ctx.is_test,
+                is_test: ctx.is_non_prod,
                 selected: ctx.selected,
             });
         }
@@ -258,6 +517,7 @@ pub(crate) fn collect_allow_attrs(
 pub(crate) fn collect_feature_cfgs(
     ctx: &FactContext<'_>,
     attrs: &[syn::Attribute],
+    is_noop_macro: bool,
     out: &mut Vec<FeatureCfgFact>,
 ) {
     for attr in attrs {
@@ -271,25 +531,16 @@ pub(crate) fn collect_feature_cfgs(
             continue;
         };
         let loc = site(ctx.root, ctx.path, attr.span());
-        walk_feature_cfg(
-            &expr,
-            false,
-            ctx.package,
-            ctx.module,
-            &loc,
-            ctx.selected,
-            out,
-        );
+        walk_feature_cfg(&expr, false, ctx, is_noop_macro, &loc, out);
     }
 }
 
 fn walk_feature_cfg(
     meta: &syn::Meta,
     negated: bool,
-    package: &str,
-    module: &str,
+    ctx: &FactContext<'_>,
+    is_noop_macro: bool,
     loc: &Site,
-    selected: bool,
     out: &mut Vec<FeatureCfgFact>,
 ) {
     match meta {
@@ -298,12 +549,14 @@ fn walk_feature_cfg(
                 && let syn::Lit::Str(name) = &lit.lit
             {
                 out.push(FeatureCfgFact {
-                    package: package.to_string(),
-                    module: module.to_string(),
+                    package: ctx.package.to_string(),
+                    module: ctx.module.to_string(),
                     feature: name.value(),
                     negated,
+                    is_non_prod: ctx.is_non_prod,
+                    is_noop_macro,
                     site: loc.clone(),
-                    selected,
+                    selected: ctx.selected,
                 });
             }
         }
@@ -320,7 +573,7 @@ fn walk_feature_cfg(
                 negated
             };
             for item in &nested {
-                walk_feature_cfg(item, next_negated, package, module, loc, selected, out);
+                walk_feature_cfg(item, next_negated, ctx, is_noop_macro, loc, out);
             }
         }
         _ => {}
@@ -328,11 +581,8 @@ fn walk_feature_cfg(
 }
 
 pub(crate) fn collect_exclusive_compile_error(
-    root: &Path,
-    path: &Path,
-    module: &str,
+    ctx: &FactContext<'_>,
     item: &syn::ItemMacro,
-    selected: bool,
     out: &mut Vec<ExclusiveFeatureGuard>,
 ) {
     if item
@@ -359,10 +609,11 @@ pub(crate) fn collect_exclusive_compile_error(
     }
     if positive_features.len() >= 2 {
         out.push(ExclusiveFeatureGuard {
-            module: module.to_string(),
+            module: ctx.module.to_string(),
             features: positive_features.into_iter().collect(),
-            site: site(root, path, item.span()),
-            selected,
+            is_non_prod: ctx.is_non_prod,
+            site: site(ctx.root, ctx.path, item.span()),
+            selected: ctx.selected,
         });
     }
 }
@@ -407,15 +658,55 @@ struct UnsafeBlockCollector<'a> {
 }
 
 impl<'ast> Visit<'ast> for UnsafeBlockCollector<'_> {
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        if cfg_active(
+            &node.attrs,
+            self.ctx.features,
+            self.ctx.target_triple,
+            self.ctx.is_test,
+        ) == Ok(false)
+        {
+            return;
+        }
+        syn::visit::visit_arm(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        let attrs = match node {
+            syn::Stmt::Local(l) => l.attrs.as_slice(),
+            syn::Stmt::Expr(e, _) => expr_attrs(e),
+            _ => &[],
+        };
+        if cfg_active(
+            attrs,
+            self.ctx.features,
+            self.ctx.target_triple,
+            self.ctx.is_test,
+        ) == Ok(false)
+        {
+            return;
+        }
+        syn::visit::visit_stmt(self, node);
+    }
+
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
+        if cfg_active(
+            &node.attrs,
+            self.ctx.features,
+            self.ctx.target_triple,
+            self.ctx.is_test,
+        ) == Ok(false)
+        {
+            return;
+        }
         let loc = site(self.ctx.root, self.ctx.path, node.unsafe_token.span);
         self.out.push(UnsafeFact {
             owner: self.owner.to_string(),
             module: self.ctx.module.to_string(),
             kind: "unsafe-block",
-            has_safety_comment: has_safety_comment(self.ctx.lines, loc.line),
+            has_safety_comment: has_safety_comment(self.ctx.lines, loc.line, false),
             site: loc,
-            is_test: self.ctx.is_test,
+            is_test: self.ctx.is_non_prod,
             selected: self.ctx.selected,
         });
         syn::visit::visit_expr_unsafe(self, node);
@@ -424,19 +715,32 @@ impl<'ast> Visit<'ast> for UnsafeBlockCollector<'_> {
     fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
 }
 
+fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
 pub(crate) fn is_mutable_static_type(ty: &syn::Type) -> Option<String> {
     let paths = extract_type_paths(ty);
     for p in paths {
         let last = p.rsplit("::").next().unwrap_or(&p);
-        if matches!(
-            last,
-            "OnceLock" | "LazyLock" | "Mutex" | "RwLock" | "RefCell"
-        ) || last.starts_with("Atomic")
-        {
+        if matches!(last, "Mutex" | "RwLock" | "RefCell" | "Cell") || last.starts_with("Atomic") {
             return Some(last.to_string());
         }
     }
     None
+}
+
+fn is_unit_lock_type(ty: &syn::Type) -> bool {
+    let compact = ty.to_token_stream().to_string().replace(' ', "");
+    compact.contains("Mutex<()>") || compact.contains("RwLock<()>")
 }
 
 pub(crate) fn collect_ambient_static(
@@ -456,10 +760,31 @@ pub(crate) fn collect_ambient_static(
             kind,
             site: site(ctx.root, ctx.path, item.span()),
             is_library: ctx.is_library,
-            is_test: ctx.is_test,
+            is_test: ctx.is_non_prod,
             selected: ctx.selected,
         });
     }
+}
+
+pub(crate) fn collect_block_ambient_statics(
+    ctx: &FactContext<'_>,
+    block: &syn::Block,
+    out: &mut Vec<AmbientStaticFact>,
+) {
+    let mut visitor = BlockStaticCollector { ctx, out };
+    visitor.visit_block(block);
+}
+
+struct BlockStaticCollector<'a> {
+    ctx: &'a FactContext<'a>,
+    out: &'a mut Vec<AmbientStaticFact>,
+}
+
+impl<'ast> Visit<'ast> for BlockStaticCollector<'_> {
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        collect_ambient_static(self.ctx, node, self.out);
+    }
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
 }
 
 pub(crate) fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
@@ -526,7 +851,7 @@ pub(crate) fn collect_test_hazards_items(
             }
             syn::Item::Static(st) => {
                 let is_mut = matches!(st.mutability, syn::StaticMutability::Mut(_))
-                    || is_mutable_static_type(&st.ty).is_some();
+                    || (is_mutable_static_type(&st.ty).is_some() && !is_unit_lock_type(&st.ty));
                 if is_mut {
                     out.push(TestHazardFact {
                         owner: format!("{module}::{}", st.ident),
@@ -665,7 +990,7 @@ impl<'ast> Visit<'ast> for TestBlockHazardCollector<'_> {
 
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
         if matches!(node.mutability, syn::StaticMutability::Mut(_))
-            || is_mutable_static_type(&node.ty).is_some()
+            || (is_mutable_static_type(&node.ty).is_some() && !is_unit_lock_type(&node.ty))
         {
             self.out.push(TestHazardFact {
                 owner: self.owner.to_string(),
