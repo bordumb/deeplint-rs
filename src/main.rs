@@ -121,27 +121,100 @@ fn check(
             return print_report(format, &[], &diagnostics, &empty_context());
         }
     };
-    let manifest = match find_manifest(&cwd, paths) {
-        Some(p) => p,
-        None => {
-            diagnostics.push(Diagnostic::new("no-manifest", "no Cargo.toml found", None));
-            return print_report(format, &[], &diagnostics, &empty_context());
-        }
-    };
-    let (root, _) = match source::cargo_inventory(&manifest, &[], true, None) {
+    let (manifest, root) = match discover_workspace(&cwd, paths) {
         Ok(data) => data,
         Err(d) => {
             diagnostics.push(d);
             return print_report(format, &[], &diagnostics, &empty_context());
         }
     };
-    let config = match Config::load(&root) {
-        Ok(c) => c,
-        Err(d) => {
-            diagnostics.push(d);
+    let config = read_config(&root, &mut diagnostics);
+    let (mut context, requested_target) = analysis_context(
+        &config,
+        target,
+        cli_features,
+        no_default_features,
+        jobs,
+        &mut diagnostics,
+    );
+    if requested_target && !valid_target(&context.target) {
+        diagnostics.push(Diagnostic::new(
+            "invalid-target",
+            format!("unknown target triple {}", context.target),
+            None,
+        ));
+        return print_report(format, &[], &diagnostics, &context);
+    }
+    let mut inventory =
+        match scan_selected_workspace(&manifest, &cwd, paths, jobs, &context, &mut diagnostics) {
+            Ok(inventory) => inventory,
+            Err(d) => {
+                diagnostics.push(d);
+                return print_report(format, &[], &diagnostics, &context);
+            }
+        };
+    complete_context(&mut context, &inventory);
+    validate_selected_sources(&cwd, paths, &inventory, &mut diagnostics);
+    validate_policy_symbols(&config, &inventory, &mut diagnostics);
+    diagnostics.append(&mut inventory.diagnostics);
+    let findings = rules::evaluate(&inventory, &config, &context);
+    print_report(format, &findings, &diagnostics, &context)
+}
+
+fn read_config(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Config {
+    match Config::load(root) {
+        Ok(config) => config,
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
             Config::default()
         }
-    };
+    }
+}
+
+fn scan_selected_workspace(
+    manifest: &Path,
+    cwd: &Path,
+    paths: &[PathBuf],
+    jobs: usize,
+    context: &Context,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<source::Inventory, Diagnostic> {
+    let (root, metadata) = source::cargo_inventory(
+        manifest,
+        &context.features,
+        context.default_features,
+        Some(context.target.as_str()),
+    )?;
+    validate_workspace_paths(&root, cwd, paths, diagnostics);
+    let selections: Vec<_> = paths
+        .iter()
+        .map(|path| absolute_selection(cwd, path))
+        .collect();
+    Ok(source::scan(
+        &root,
+        &metadata,
+        &selections,
+        &context.features,
+        jobs.max(1),
+        &context.target,
+    ))
+}
+
+fn discover_workspace(cwd: &Path, paths: &[PathBuf]) -> Result<(PathBuf, PathBuf), Diagnostic> {
+    let manifest = find_manifest(cwd, paths)
+        .ok_or_else(|| Diagnostic::new("no-manifest", "no Cargo.toml found", None))?;
+    let (root, _) = source::cargo_inventory(&manifest, &[], true, None)?;
+    Ok((manifest, root))
+}
+
+fn analysis_context(
+    config: &Config,
+    requested_target: Option<String>,
+    cli_features: &[String],
+    no_default_features: bool,
+    jobs: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (Context, bool) {
     if jobs == 0 {
         diagnostics.push(Diagnostic::new(
             "invalid-jobs",
@@ -164,46 +237,36 @@ fn check(
             None,
         ));
     }
-    let default_features = config.analysis.default_features && !no_default_features;
-    let requested_target = target.or(config.analysis.target.clone());
-    let target = requested_target.clone().unwrap_or_else(host_target);
-    let mut context = Context {
-        target,
-        features: features.clone(),
-        default_features,
+    let chosen_target = requested_target.or(config.analysis.target.clone());
+    let context = Context {
+        target: chosen_target.clone().unwrap_or_else(host_target),
+        features,
+        default_features: config.analysis.default_features && !no_default_features,
         packages: vec![],
         target_kinds: vec![],
     };
-    if requested_target.is_some() && !valid_target(&context.target) {
-        diagnostics.push(Diagnostic::new(
-            "invalid-target",
-            format!("unknown target triple {}", context.target),
-            None,
-        ));
-        return print_report(format, &[], &diagnostics, &context);
+    (context, chosen_target.is_some())
+}
+
+fn absolute_selection(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
     }
-    let (root, metadata) = match source::cargo_inventory(
-        &manifest,
-        &features,
-        default_features,
-        Some(context.target.as_str()),
-    ) {
-        Ok(data) => data,
-        Err(d) => {
-            diagnostics.push(d);
-            return print_report(format, &[], &diagnostics, &context);
-        }
-    };
-    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+}
+
+fn validate_workspace_paths(
+    root: &Path,
+    cwd: &Path,
+    paths: &[PathBuf],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for path in paths {
-        let absolute = if path.is_absolute() {
-            path.clone()
-        } else {
-            cwd.join(path)
-        };
-        if absolute
+        if absolute_selection(cwd, path)
             .canonicalize()
-            .map_or(true, |p| !p.starts_with(&root_canonical))
+            .map_or(true, |selection| !selection.starts_with(&canonical_root))
         {
             diagnostics.push(Diagnostic::new(
                 "invalid-path",
@@ -215,31 +278,25 @@ fn check(
             ));
         }
     }
-    let mut inventory = source::scan(
-        &root,
-        &metadata,
-        &paths
-            .iter()
-            .map(|p| {
-                if p.is_absolute() {
-                    p.clone()
-                } else {
-                    cwd.join(p)
-                }
-            })
-            .collect::<Vec<_>>(),
-        &features,
-        jobs.max(1),
-        &context.target,
-    );
+}
+
+fn complete_context(context: &mut Context, inventory: &source::Inventory) {
     context.packages = inventory
         .packages
         .iter()
-        .filter(|p| p.selected)
-        .map(|p| p.name.clone())
+        .filter(|package| package.selected)
+        .map(|package| package.name.clone())
         .collect();
     context.packages.sort();
     context.target_kinds = inventory.target_kinds.iter().cloned().collect();
+}
+
+fn validate_selected_sources(
+    cwd: &Path,
+    paths: &[PathBuf],
+    inventory: &source::Inventory,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if !inventory.modules.iter().any(|module| module.selected) {
         diagnostics.push(Diagnostic::new(
             "empty-selection",
@@ -248,11 +305,7 @@ fn check(
         ));
     }
     for path in paths {
-        let absolute = if path.is_absolute() {
-            path.clone()
-        } else {
-            cwd.join(path)
-        };
+        let absolute = absolute_selection(cwd, path);
         if absolute.extension().is_some_and(|ext| ext == "rs")
             && !inventory
                 .modules
@@ -269,57 +322,20 @@ fn check(
             ));
         }
     }
+}
+
+fn validate_policy_symbols(
+    config: &Config,
+    inventory: &source::Inventory,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for name in &config.review.compatibility_facades {
-        let count = inventory
-            .functions
-            .iter()
-            .filter(|f| f.selected && &f.name == name)
-            .count();
-        if count != 1 {
-            diagnostics.push(Diagnostic::new(
-                if count == 0 {
-                    "unknown-symbol"
-                } else {
-                    "ambiguous-symbol"
-                },
-                format!("compatibility facade {name} resolves to {count} functions"),
-                Some("deeplint.toml".into()),
-            ));
-        }
+        validate_unique_symbol(name, "compatibility facade", inventory, diagnostics);
     }
     for policy in &config.hot_path_policies {
-        for name in &policy.functions {
-            let matching: Vec<_> = inventory
-                .functions
-                .iter()
-                .filter(|f| &f.name == name)
-                .collect();
-            match matching.as_slice() {
-                [function] => {
-                    for collection in &policy.collections {
-                        if !function.params.contains(collection) {
-                            diagnostics.push(Diagnostic::new(
-                                "unknown-parameter",
-                                format!("{name} has no parameter {collection}"),
-                                Some("deeplint.toml".into()),
-                            ));
-                        }
-                    }
-                }
-                [] => diagnostics.push(Diagnostic::new(
-                    "unknown-symbol",
-                    format!("hot path {name} was not found"),
-                    Some("deeplint.toml".into()),
-                )),
-                _ => diagnostics.push(Diagnostic::new(
-                    "ambiguous-symbol",
-                    format!("hot path {name} resolves to {} functions", matching.len()),
-                    Some("deeplint.toml".into()),
-                )),
-            }
-        }
+        validate_hot_path(policy, inventory, diagnostics);
     }
-    for name in config
+    let names = config
         .outcome_policies
         .iter()
         .flat_map(|policy| policy.functions.iter())
@@ -335,28 +351,73 @@ fn check(
                 .independent_similarity_pairs
                 .iter()
                 .flat_map(|pair| pair.iter()),
-        )
-    {
-        let count = inventory
+        );
+    for name in names {
+        validate_unique_symbol(name, "configured function", inventory, diagnostics);
+    }
+}
+
+fn validate_unique_symbol(
+    name: &str,
+    label: &str,
+    inventory: &source::Inventory,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let count = inventory
+        .functions
+        .iter()
+        .filter(|function| function.selected && function.name == name)
+        .count();
+    if count != 1 {
+        diagnostics.push(Diagnostic::new(
+            if count == 0 {
+                "unknown-symbol"
+            } else {
+                "ambiguous-symbol"
+            },
+            format!("{label} {name} resolves to {count} functions"),
+            Some("deeplint.toml".into()),
+        ));
+    }
+}
+
+fn validate_hot_path(
+    policy: &config::HotPathPolicy,
+    inventory: &source::Inventory,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for name in &policy.functions {
+        let matching: Vec<_> = inventory
             .functions
             .iter()
-            .filter(|f| f.selected && &f.name == name)
-            .count();
-        if count != 1 {
+            .filter(|function| &function.name == name)
+            .collect();
+        let [function] = matching.as_slice() else {
             diagnostics.push(Diagnostic::new(
-                if count == 0 {
+                if matching.is_empty() {
                     "unknown-symbol"
                 } else {
                     "ambiguous-symbol"
                 },
-                format!("configured function {name} resolves to {count} functions"),
+                if matching.is_empty() {
+                    format!("hot path {name} was not found")
+                } else {
+                    format!("hot path {name} resolves to {} functions", matching.len())
+                },
                 Some("deeplint.toml".into()),
             ));
+            continue;
+        };
+        for collection in &policy.collections {
+            if !function.params.contains(collection) {
+                diagnostics.push(Diagnostic::new(
+                    "unknown-parameter",
+                    format!("{name} has no parameter {collection}"),
+                    Some("deeplint.toml".into()),
+                ));
+            }
         }
     }
-    diagnostics.append(&mut inventory.diagnostics);
-    let findings = rules::evaluate(&inventory, &config, &context);
-    print_report(format, &findings, &diagnostics, &context)
 }
 
 fn empty_context() -> Context {
@@ -418,88 +479,113 @@ fn find_manifest(cwd: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     }
 }
 
+enum ReportRecord<'a> {
+    Finding(&'a model::Finding),
+    Diagnostic(&'a Diagnostic),
+}
+
+fn ordered_records<'a>(
+    findings: &'a [model::Finding],
+    diagnostics: &'a [Diagnostic],
+) -> Vec<ReportRecord<'a>> {
+    let mut records: Vec<_> = findings
+        .iter()
+        .map(ReportRecord::Finding)
+        .chain(diagnostics.iter().map(ReportRecord::Diagnostic))
+        .collect();
+    records.sort_by_cached_key(|record| match record {
+        ReportRecord::Finding(finding) => (
+            false,
+            finding.path.clone(),
+            finding.line,
+            finding.column,
+            finding.rule.to_string(),
+            finding.message.clone(),
+        ),
+        ReportRecord::Diagnostic(diagnostic) => (
+            diagnostic.path.is_none(),
+            diagnostic.path.as_deref().unwrap_or("").to_string(),
+            diagnostic.line.unwrap_or(usize::MAX),
+            diagnostic.column.unwrap_or(usize::MAX),
+            diagnostic.code.clone(),
+            diagnostic.message.to_string(),
+        ),
+    });
+    records
+}
+
+fn write_ndjson(records: &[ReportRecord<'_>], summary: &Summary<'_>) {
+    for record in records {
+        let json = match record {
+            ReportRecord::Finding(finding) => serde_json::to_string(finding),
+            ReportRecord::Diagnostic(diagnostic) => serde_json::to_string(diagnostic),
+        };
+        println!("{}", json.expect("report records are serializable"));
+    }
+    println!(
+        "{}",
+        serde_json::to_string(summary).expect("summary is serializable")
+    );
+}
+
+fn write_text(
+    records: &[ReportRecord<'_>],
+    status: &str,
+    errors: usize,
+    advisories: usize,
+    diagnostics: usize,
+) {
+    for record in records {
+        match record {
+            ReportRecord::Finding(finding) => println!(
+                "{}:{}:{}: {} {}: {}",
+                finding.path,
+                finding.line,
+                finding.column,
+                finding.severity,
+                finding.rule,
+                finding.message
+            ),
+            ReportRecord::Diagnostic(diagnostic) => {
+                println!("{}: {}", diagnostic.code, diagnostic.message);
+            }
+        }
+    }
+    println!("{status}: {errors} errors, {advisories} advisories, {diagnostics} diagnostics");
+}
+
 fn print_report(
     format: &str,
     findings: &[model::Finding],
     diagnostics: &[Diagnostic],
     context: &Context,
 ) -> i32 {
-    let errors = findings.iter().filter(|f| f.severity == "error").count();
+    let errors = findings
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .count();
     let advisories = findings.len() - errors;
     let status = if diagnostics.is_empty() {
         "complete"
     } else {
         "partial"
     };
-    enum Record<'a> {
-        Finding(&'a model::Finding),
-        Diagnostic(&'a Diagnostic),
-    }
-    let mut records: Vec<Record<'_>> = findings
-        .iter()
-        .map(Record::Finding)
-        .chain(diagnostics.iter().map(Record::Diagnostic))
-        .collect();
-    records.sort_by_cached_key(|record| match record {
-        Record::Finding(f) => (
-            false,
-            f.path.clone(),
-            f.line,
-            f.column,
-            f.rule.to_string(),
-            f.message.clone(),
-        ),
-        Record::Diagnostic(d) => (
-            d.path.is_none(),
-            d.path.as_deref().unwrap_or("").to_string(),
-            d.line.unwrap_or(usize::MAX),
-            d.column.unwrap_or(usize::MAX),
-            d.code.clone(),
-            d.message.to_string(),
-        ),
-    });
+    let records = ordered_records(findings, diagnostics);
     if format == "ndjson" {
-        for record in &records {
-            let json = match record {
-                Record::Finding(finding) => serde_json::to_string(finding),
-                Record::Diagnostic(diagnostic) => serde_json::to_string(diagnostic),
-            };
-            println!("{}", json.expect("report records are serializable"));
-        }
-        println!(
-            "{}",
-            serde_json::to_string(&Summary {
+        write_ndjson(
+            &records,
+            &Summary {
                 schema_version: 1,
                 record_type: "summary",
                 status,
                 errors,
                 advisories,
                 diagnostics: diagnostics.len(),
-                context
-            })
-            .unwrap_or_default()
+                context,
+            },
         );
     } else {
-        for record in &records {
-            match record {
-                Record::Finding(finding) => println!(
-                    "{}:{}:{}: {} {}: {}",
-                    finding.path,
-                    finding.line,
-                    finding.column,
-                    finding.severity,
-                    finding.rule,
-                    finding.message
-                ),
-                Record::Diagnostic(diagnostic) => {
-                    println!("{}: {}", diagnostic.code, diagnostic.message)
-                }
-            }
-        }
-        println!(
-            "{status}: {errors} errors, {advisories} advisories, {} diagnostics",
-            diagnostics.len()
-        );
+        write_text(&records, status, errors, advisories, diagnostics.len());
     }
     if !diagnostics.is_empty() {
         2

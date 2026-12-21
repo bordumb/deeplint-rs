@@ -277,107 +277,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Diagnostic> {
-        let mut features = BTreeSet::new();
-        for feature in &self.analysis.features {
-            if !valid_feature(feature) || !features.insert(feature) {
-                return Err(Diagnostic::new(
-                    "invalid-feature",
-                    format!("analysis.features contains invalid or duplicate feature {feature:?}"),
-                    Some("deeplint.toml".into()),
-                ));
-            }
-        }
-        for (name, value) in &self.rules {
-            if !RULES.iter().any(|rule| rule.id == name) {
-                return Err(Diagnostic::new(
-                    "unknown-rule",
-                    format!("rules.{name}: unknown rule"),
-                    Some("deeplint.toml".into()),
-                ));
-            }
-            if Severity::parse(value).is_none() {
-                return Err(Diagnostic::new(
-                    "invalid-severity",
-                    format!("rules.{name} = {value:?}; allowed: error, advisory, off"),
-                    Some("deeplint.toml".into()),
-                ));
-            }
-        }
-        let mut names = BTreeSet::new();
-        for (name, a, b) in self
-            .crate_policies
-            .iter()
-            .map(|p| (&p.name, &p.packages, &p.forbidden))
-            .chain(
-                self.module_policies
-                    .iter()
-                    .map(|p| (&p.name, &p.modules, &p.forbidden)),
-            )
-            .chain(
-                self.hot_path_policies
-                    .iter()
-                    .map(|p| (&p.name, &p.functions, &p.collections)),
-            )
-            .chain(
-                self.outcome_policies
-                    .iter()
-                    .map(|p| (&p.name, &p.functions, &p.outcome_fields)),
-            )
-            .chain(
-                self.history_path_policies
-                    .iter()
-                    .map(|p| (&p.name, &p.requests, &p.scanners)),
-            )
-        {
-            if name.trim().is_empty()
-                || a.is_empty()
-                || b.is_empty()
-                || a.iter().chain(b).any(|part| part.trim().is_empty())
-                || !names.insert(name)
-            {
-                return Err(Diagnostic::new(
-                    "invalid-policy",
-                    format!("policy {name:?} needs a unique nonempty name and nonempty lists"),
-                    Some("deeplint.toml".into()),
-                ));
-            }
-        }
-        for policy in &self.outcome_policies {
-            if policy.receipt_fields.is_empty()
-                || policy
-                    .receipt_fields
-                    .iter()
-                    .any(|field| field.trim().is_empty())
-            {
-                return Err(Diagnostic::new(
-                    "invalid-policy",
-                    format!("outcome policy {:?} needs receipt_fields", policy.name),
-                    Some("deeplint.toml".into()),
-                ));
-            }
-        }
-        for pair in &self.review.independent_similarity_pairs {
-            if pair[0].trim().is_empty() || pair[1].trim().is_empty() || pair[0] == pair[1] {
-                return Err(Diagnostic::new(
-                    "invalid-similarity-pair",
-                    "similarity pair needs two distinct nonempty names",
-                    Some("deeplint.toml".into()),
-                ));
-            }
-        }
-        for (pattern, rules) in &self.per_file_ignores {
-            if pattern.starts_with('/')
-                || pattern.contains("..")
-                || rules.iter().any(|r| !RULES.iter().any(|rule| rule.id == r))
-            {
-                return Err(Diagnostic::new(
-                    "invalid-ignore",
-                    format!("invalid per_file_ignores entry {pattern:?}"),
-                    Some("deeplint.toml".into()),
-                ));
-            }
-        }
-        Ok(())
+        validate_features(&self.analysis.features)?;
+        validate_rules(&self.rules)?;
+        validate_policies(self)?;
+        validate_review(&self.review)?;
+        validate_ignores(&self.per_file_ignores)
     }
 
     pub fn severity(&self, rule: &str) -> Severity {
@@ -416,4 +320,140 @@ fn glob_match(pattern: &str, path: &str) -> bool {
     } else {
         pattern == path
     }
+}
+
+fn validate_features(features: &[String]) -> Result<(), Diagnostic> {
+    let mut seen = BTreeSet::new();
+    for feature in features {
+        if !valid_feature(feature) || !seen.insert(feature) {
+            return Err(Diagnostic::new(
+                "invalid-feature",
+                format!("analysis.features contains invalid or duplicate feature {feature:?}"),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rules(rules: &BTreeMap<String, String>) -> Result<(), Diagnostic> {
+    for (name, value) in rules {
+        if !RULES.iter().any(|rule| rule.id == name) {
+            return Err(Diagnostic::new(
+                "unknown-rule",
+                format!("rules.{name}: unknown rule"),
+                Some("deeplint.toml".into()),
+            ));
+        }
+        if Severity::parse(value).is_none() {
+            return Err(Diagnostic::new(
+                "invalid-severity",
+                format!("rules.{name} = {value:?}; allowed: error, advisory, off"),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_policy(
+    name: &str,
+    first: &[String],
+    second: &[String],
+    seen: &mut BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    if name.trim().is_empty()
+        || first.is_empty()
+        || second.is_empty()
+        || first
+            .iter()
+            .chain(second)
+            .any(|part| part.trim().is_empty())
+        || !seen.insert(name.to_string())
+    {
+        return Err(Diagnostic::new(
+            "invalid-policy",
+            format!("policy {name:?} needs a unique nonempty name and nonempty lists"),
+            Some("deeplint.toml".into()),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_policies(config: &Config) -> Result<(), Diagnostic> {
+    let mut names = BTreeSet::new();
+    for policy in &config.crate_policies {
+        validate_policy(
+            &policy.name,
+            &policy.packages,
+            &policy.forbidden,
+            &mut names,
+        )?;
+    }
+    for policy in &config.module_policies {
+        validate_policy(&policy.name, &policy.modules, &policy.forbidden, &mut names)?;
+    }
+    for policy in &config.hot_path_policies {
+        validate_policy(
+            &policy.name,
+            &policy.functions,
+            &policy.collections,
+            &mut names,
+        )?;
+    }
+    for policy in &config.outcome_policies {
+        validate_policy(
+            &policy.name,
+            &policy.functions,
+            &policy.outcome_fields,
+            &mut names,
+        )?;
+        if policy.receipt_fields.is_empty()
+            || policy
+                .receipt_fields
+                .iter()
+                .any(|field| field.trim().is_empty())
+        {
+            return Err(Diagnostic::new(
+                "invalid-policy",
+                format!("outcome policy {:?} needs receipt_fields", policy.name),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    for policy in &config.history_path_policies {
+        validate_policy(&policy.name, &policy.requests, &policy.scanners, &mut names)?;
+    }
+    Ok(())
+}
+
+fn validate_review(review: &Review) -> Result<(), Diagnostic> {
+    for pair in &review.independent_similarity_pairs {
+        if pair[0].trim().is_empty() || pair[1].trim().is_empty() || pair[0] == pair[1] {
+            return Err(Diagnostic::new(
+                "invalid-similarity-pair",
+                "similarity pair needs two distinct nonempty names",
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ignores(ignores: &BTreeMap<String, Vec<String>>) -> Result<(), Diagnostic> {
+    for (pattern, rules) in ignores {
+        if pattern.starts_with('/')
+            || pattern.contains("..")
+            || rules
+                .iter()
+                .any(|name| !RULES.iter().any(|rule| rule.id == name))
+        {
+            return Err(Diagnostic::new(
+                "invalid-ignore",
+                format!("invalid per_file_ignores entry {pattern:?}"),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    Ok(())
 }

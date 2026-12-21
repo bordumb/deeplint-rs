@@ -226,19 +226,21 @@ pub fn run(base: &Path, candidate: &Path, format: &str, move_args: &[String]) ->
             }
             0
         }
-        Err(reason) => {
-            let diagnostic = Diagnostic::new("comparison-input", reason, None);
-            if format == "ndjson" {
-                println!(
-                    "{}",
-                    serde_json::to_string(&diagnostic).expect("diagnostic is serializable")
-                );
-            } else {
-                eprintln!("comparison-input: {}", diagnostic.message);
-            }
-            2
-        }
+        Err(reason) => report_input_error(format, reason),
     }
+}
+
+fn report_input_error(format: &str, reason: String) -> i32 {
+    let diagnostic = Diagnostic::new("comparison-input", reason, None);
+    if format == "ndjson" {
+        println!(
+            "{}",
+            serde_json::to_string(&diagnostic).expect("diagnostic is serializable")
+        );
+    } else {
+        eprintln!("comparison-input: {}", diagnostic.message);
+    }
+    2
 }
 
 fn compare(
@@ -251,60 +253,19 @@ fn compare(
     if base.context != candidate.context {
         return Err("analysis contexts differ; rerun with the same target, features, packages and target kinds".into());
     }
-    let mut moved = BTreeMap::new();
-    let mut old_names = BTreeSet::new();
-    for arg in move_args {
-        let (old, new) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --move {arg:?}; expected OLD=NEW"))?;
-        if old.is_empty()
-            || new.is_empty()
-            || !old_names.insert(old.to_string())
-            || moved.insert(new.to_string(), old.to_string()).is_some()
-        {
-            return Err(format!("invalid or ambiguous --move {arg:?}"));
-        }
-    }
-    for (new, old) in &moved {
-        if !base
-            .findings
-            .iter()
-            .any(|f| f.evidence.get("owner").and_then(Value::as_str) == Some(old))
-            || !candidate
-                .findings
-                .iter()
-                .any(|f| f.evidence.get("owner").and_then(Value::as_str) == Some(new))
-        {
-            return Err(format!(
-                "--move {old}={new} does not identify findings in both reports"
-            ));
-        }
-    }
+    let moved = validated_moves(&base, &candidate, move_args)?;
     let base_index = indexed(&base, &BTreeMap::new())?;
     let candidate_index = indexed(&candidate, &moved)?;
     let base_label = base_path.display().to_string();
     let candidate_label = candidate_path.display().to_string();
     let mut records = Vec::new();
-    let counts = |report: &Report| {
-        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for finding in &report.findings {
-            *counts
-                .entry((scope(&finding.path).to_string(), finding.rule.clone()))
-                .or_default() += 1;
-        }
-        counts
-    };
-    let before = counts(&base);
-    let after = counts(&candidate);
-    for scope_name in ["production", "test"] {
-        let (base_max, base_total) = size_metrics(&base, scope_name)?;
-        let (candidate_max, candidate_total) = size_metrics(&candidate, scope_name)?;
-        records.push(json!({"schema_version":1,"type":"comparison-size","base_report":base_label,"candidate_report":candidate_label,"scope":scope_name,"base_max_flagged_function_lines":base_max,"candidate_max_flagged_function_lines":candidate_max,"base_cumulative_flagged_function_lines":base_total,"candidate_cumulative_flagged_function_lines":candidate_total}));
-    }
-    let groups: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
-    for (scope, rule) in groups {
-        records.push(json!({"schema_version":1,"type":"comparison-count","base_report":base_label,"candidate_report":candidate_label,"scope":scope,"rule":rule,"base":before.get(&(scope.clone(),rule.clone())).copied().unwrap_or(0),"candidate":after.get(&(scope,rule)).copied().unwrap_or(0)}));
-    }
+    append_group_records(
+        &base,
+        &candidate,
+        &base_label,
+        &candidate_label,
+        &mut records,
+    )?;
     let identities: BTreeSet<_> = base_index
         .keys()
         .chain(candidate_index.keys())
@@ -336,6 +297,74 @@ fn compare(
     }
     records.push(json!({"schema_version":1,"type":"comparison-summary","base_report":base_label,"candidate_report":candidate_label,"status":"complete","added":added,"removed":removed,"persistent":persistent,"scope_classification":"path-component:tests"}));
     Ok(records)
+}
+
+fn validated_moves(
+    base: &Report,
+    candidate: &Report,
+    move_args: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut moved = BTreeMap::new();
+    let mut old_names = BTreeSet::new();
+    for arg in move_args {
+        let (old, new) = arg
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --move {arg:?}; expected OLD=NEW"))?;
+        if old.is_empty()
+            || new.is_empty()
+            || !old_names.insert(old.to_string())
+            || moved.insert(new.to_string(), old.to_string()).is_some()
+        {
+            return Err(format!("invalid or ambiguous --move {arg:?}"));
+        }
+    }
+    for (new, old) in &moved {
+        let has_old = base
+            .findings
+            .iter()
+            .any(|finding| finding.evidence.get("owner").and_then(Value::as_str) == Some(old));
+        let has_new = candidate
+            .findings
+            .iter()
+            .any(|finding| finding.evidence.get("owner").and_then(Value::as_str) == Some(new));
+        if !has_old || !has_new {
+            return Err(format!(
+                "--move {old}={new} does not identify findings in both reports"
+            ));
+        }
+    }
+    Ok(moved)
+}
+
+fn rule_counts(report: &Report) -> BTreeMap<(String, String), usize> {
+    let mut counts = BTreeMap::new();
+    for finding in &report.findings {
+        *counts
+            .entry((scope(&finding.path).to_string(), finding.rule.clone()))
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+fn append_group_records(
+    base: &Report,
+    candidate: &Report,
+    base_label: &str,
+    candidate_label: &str,
+    records: &mut Vec<Value>,
+) -> Result<(), String> {
+    let before = rule_counts(base);
+    let after = rule_counts(candidate);
+    for scope_name in ["production", "test"] {
+        let (base_max, base_total) = size_metrics(base, scope_name)?;
+        let (candidate_max, candidate_total) = size_metrics(candidate, scope_name)?;
+        records.push(json!({"schema_version":1,"type":"comparison-size","base_report":base_label,"candidate_report":candidate_label,"scope":scope_name,"base_max_flagged_function_lines":base_max,"candidate_max_flagged_function_lines":candidate_max,"base_cumulative_flagged_function_lines":base_total,"candidate_cumulative_flagged_function_lines":candidate_total}));
+    }
+    let groups: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
+    for (scope, rule) in groups {
+        records.push(json!({"schema_version":1,"type":"comparison-count","base_report":base_label,"candidate_report":candidate_label,"scope":scope,"rule":rule,"base":before.get(&(scope.clone(),rule.clone())).copied().unwrap_or(0),"candidate":after.get(&(scope,rule)).copied().unwrap_or(0)}));
+    }
+    Ok(())
 }
 
 fn size_metrics(report: &Report, scope_name: &str) -> Result<(u64, u64), String> {

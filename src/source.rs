@@ -101,6 +101,12 @@ pub fn scan(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    let discovery = Discovery {
+        root,
+        metadata,
+        selections,
+        features,
+    };
     let mut visited = BTreeSet::new();
     let mut targets = Vec::new();
     for package in metadata
@@ -112,184 +118,263 @@ pub fn scan(
         let Some(id) = package.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !members.contains(id) {
-            continue;
+        if members.contains(id) {
+            register_package(
+                &discovery,
+                package,
+                id,
+                &mut inventory,
+                &mut targets,
+                &mut visited,
+            );
         }
-        let Some(name) = package.get("name").and_then(Value::as_str) else {
+    }
+    let reads = read_target_roots(&targets, jobs, &mut inventory.diagnostics);
+    for (target, content) in targets.iter().zip(reads) {
+        collect_target(
+            root,
+            selections,
+            target,
+            target_triple,
+            content,
+            &mut inventory,
+        );
+    }
+    inventory
+}
+
+struct Discovery<'a> {
+    root: &'a Path,
+    metadata: &'a Value,
+    selections: &'a [PathBuf],
+    features: &'a [String],
+}
+
+fn register_package(
+    discovery: &Discovery<'_>,
+    package: &Value,
+    id: &str,
+    inventory: &mut Inventory,
+    targets: &mut Vec<ScanTarget>,
+    visited: &mut BTreeSet<String>,
+) {
+    let Some(name) = package.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(manifest) = package.get("manifest_path").and_then(Value::as_str) else {
+        return;
+    };
+    let manifest_path = Path::new(manifest);
+    let content = read_manifest(discovery.root, manifest_path, &mut inventory.diagnostics);
+    let resolved = resolved_features(discovery.metadata, id);
+    let active = if resolved.is_empty() {
+        discovery.features
+    } else {
+        &resolved
+    };
+    let dependencies = dependency_facts(discovery.root, manifest_path, package, content.as_deref());
+    inventory.packages.push(Package {
+        name: name.to_string(),
+        dependencies,
+        selected: discovery.selections.is_empty()
+            || discovery.selections.iter().any(|selection| {
+                let directory = manifest_path.parent().unwrap_or(discovery.root);
+                selection.starts_with(directory) || directory.starts_with(selection)
+            }),
+    });
+    register_targets(
+        discovery, package, id, name, active, inventory, targets, visited,
+    );
+}
+
+fn read_manifest(root: &Path, path: &Path, diagnostics: &mut Vec<Diagnostic>) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(error) => {
+            diagnostics.push(Diagnostic::new(
+                "manifest-read",
+                error.to_string(),
+                Some(
+                    path.strip_prefix(root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+            ));
+            None
+        }
+    }
+}
+
+fn resolved_features(metadata: &Value, id: &str) -> Vec<String> {
+    metadata
+        .get("resolve")
+        .and_then(|resolve| resolve.get("nodes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|node| node.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|node| node.get("features"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn dependency_facts(
+    root: &Path,
+    manifest: &Path,
+    package: &Value,
+    content: Option<&str>,
+) -> Vec<Dependency> {
+    package
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|dependency| {
+            let name = dependency.get("name")?.as_str()?;
+            let rename = dependency.get("rename").and_then(Value::as_str);
+            Some(Dependency {
+                name: name.to_string(),
+                rename: rename.map(str::to_string),
+                kind: dependency
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("normal")
+                    .to_string(),
+                optional: dependency
+                    .get("optional")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                target: dependency
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                site: content
+                    .and_then(|text| manifest_site(root, manifest, text, rename.unwrap_or(name))),
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_targets(
+    discovery: &Discovery<'_>,
+    package: &Value,
+    id: &str,
+    name: &str,
+    active: &[String],
+    inventory: &mut Inventory,
+    targets: &mut Vec<ScanTarget>,
+    visited: &mut BTreeSet<String>,
+) {
+    for target in package
+        .get("targets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(src) = target.get("src_path").and_then(Value::as_str) else {
             continue;
         };
-        let Some(manifest) = package.get("manifest_path").and_then(Value::as_str) else {
-            continue;
-        };
-        let manifest_path = Path::new(manifest);
-        let manifest_content = match std::fs::read_to_string(manifest_path) {
-            Ok(content) => Some(content),
-            Err(error) => {
-                inventory.diagnostics.push(Diagnostic::new(
-                    "manifest-read",
-                    error.to_string(),
-                    Some(
-                        manifest_path
-                            .strip_prefix(root)
-                            .unwrap_or(manifest_path)
-                            .to_string_lossy()
-                            .to_string(),
-                    ),
-                ));
-                None
-            }
-        };
-        let resolved_features: Vec<String> = metadata
-            .get("resolve")
-            .and_then(|r| r.get("nodes"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|node| node.get("id").and_then(Value::as_str) == Some(id))
-            .and_then(|node| node.get("features"))
+        let kinds: Vec<&str> = target
+            .get("kind")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::to_string)
             .collect();
-        let active_features = if resolved_features.is_empty() {
-            features
-        } else {
-            &resolved_features
-        };
-        let dependencies = package
-            .get("dependencies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|d| {
-                Some(Dependency {
-                    name: d.get("name")?.as_str()?.to_string(),
-                    rename: d.get("rename").and_then(Value::as_str).map(str::to_string),
-                    kind: d
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("normal")
-                        .to_string(),
-                    optional: d.get("optional").and_then(Value::as_bool).unwrap_or(false),
-                    target: d.get("target").and_then(Value::as_str).map(str::to_string),
-                    site: manifest_content.as_deref().and_then(|content| {
-                        manifest_site(
-                            root,
-                            manifest_path,
-                            content,
-                            d.get("rename")
-                                .and_then(Value::as_str)
-                                .or_else(|| d.get("name").and_then(Value::as_str))?,
-                        )
-                    }),
-                })
-            })
-            .collect();
-        inventory.packages.push(Package {
-            name: name.to_string(),
-            dependencies,
-            selected: selections.is_empty()
-                || selections.iter().any(|selection| {
-                    let package_dir = Path::new(manifest).parent().unwrap_or(root);
-                    selection.starts_with(package_dir) || package_dir.starts_with(selection)
-                }),
-        });
-        for target in package
-            .get("targets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(src) = target.get("src_path").and_then(Value::as_str) else {
-                continue;
-            };
-            let kinds: Vec<&str> = target
-                .get("kind")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            if !kinds.iter().any(|k| {
-                matches!(
-                    *k,
-                    "lib" | "rlib" | "dylib" | "proc-macro" | "bin" | "test" | "example" | "bench"
-                )
-            }) {
-                continue;
-            }
-            let target_name = target
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(name)
-                .replace('-', "_");
-            let path = PathBuf::from(src);
-            let key = format!("{}:{target_name}", path.display());
-            if !visited.insert(key) {
-                continue;
-            }
-            let selected = selected(root, &path, selections);
-            let is_library = kinds
+        if !kinds.iter().any(|kind| supported_target_kind(kind)) {
+            continue;
+        }
+        let target_name = target
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(name)
+            .replace('-', "_");
+        let path = PathBuf::from(src);
+        if !visited.insert(format!("{}:{target_name}", path.display())) {
+            continue;
+        }
+        let selected = selected(discovery.root, &path, discovery.selections);
+        if selected {
+            inventory
+                .target_kinds
+                .extend(kinds.iter().map(|kind| (*kind).to_string()));
+        }
+        targets.push(ScanTarget {
+            path,
+            name: target_name.clone(),
+            key: format!("{id}:{}:{target_name}", kinds.join("+")),
+            is_library: kinds
                 .iter()
-                .any(|kind| matches!(*kind, "lib" | "rlib" | "dylib" | "proc-macro"));
-            if selected {
-                inventory
-                    .target_kinds
-                    .extend(kinds.iter().map(|kind| (*kind).to_string()));
-            }
-            targets.push(ScanTarget {
-                path,
-                name: target_name.clone(),
-                key: format!("{id}:{}:{target_name}", kinds.join("+")),
-                is_library,
-                is_test: kinds.contains(&"test"),
-                selected,
-                features: active_features.to_vec(),
-            });
-        }
+                .any(|kind| matches!(*kind, "lib" | "rlib" | "dylib" | "proc-macro")),
+            is_test: kinds.contains(&"test"),
+            selected,
+            features: active.to_vec(),
+        });
     }
+}
+
+fn supported_target_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "lib" | "rlib" | "dylib" | "proc-macro" | "bin" | "test" | "example" | "bench"
+    )
+}
+
+fn read_target_roots(
+    targets: &[ScanTarget],
+    jobs: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<std::io::Result<String>> {
     let read_one = |target: &ScanTarget| std::fs::read_to_string(&target.path);
-    let reads: Vec<std::io::Result<String>> = if jobs <= 1 {
-        targets.iter().map(read_one).collect()
-    } else {
-        match rayon::ThreadPoolBuilder::new().num_threads(jobs).build() {
-            Ok(pool) => pool.install(|| targets.par_iter().map(read_one).collect()),
-            Err(error) => {
-                inventory
-                    .diagnostics
-                    .push(Diagnostic::new("worker-pool", error.to_string(), None));
-                targets.iter().map(read_one).collect()
-            }
-        }
-    };
-    for (target, content) in targets.iter().zip(reads) {
-        let mut local = Inventory::default();
-        scan_file(
-            root,
-            &target.path,
-            &target.name,
-            &target.key,
-            target.is_library,
-            target.is_test,
-            target.selected,
-            selections,
-            &target.features,
-            target_triple,
-            true,
-            Some(content),
-            &mut local,
-            &mut BTreeSet::new(),
-        );
-        inventory.modules.append(&mut local.modules);
-        inventory.symbols.append(&mut local.symbols);
-        inventory.imports.append(&mut local.imports);
-        inventory.functions.append(&mut local.functions);
-        inventory.structs.append(&mut local.structs);
-        inventory.diagnostics.append(&mut local.diagnostics);
+    if jobs <= 1 {
+        return targets.iter().map(read_one).collect();
     }
-    inventory
+    match rayon::ThreadPoolBuilder::new().num_threads(jobs).build() {
+        Ok(pool) => pool.install(|| targets.par_iter().map(read_one).collect()),
+        Err(error) => {
+            diagnostics.push(Diagnostic::new("worker-pool", error.to_string(), None));
+            targets.iter().map(read_one).collect()
+        }
+    }
+}
+
+fn collect_target(
+    root: &Path,
+    selections: &[PathBuf],
+    target: &ScanTarget,
+    target_triple: &str,
+    content: std::io::Result<String>,
+    inventory: &mut Inventory,
+) {
+    let mut local = Inventory::default();
+    scan_file(
+        root,
+        &target.path,
+        &target.name,
+        &target.key,
+        target.is_library,
+        target.is_test,
+        target.selected,
+        selections,
+        &target.features,
+        target_triple,
+        true,
+        Some(content),
+        &mut local,
+        &mut BTreeSet::new(),
+    );
+    inventory.modules.append(&mut local.modules);
+    inventory.symbols.append(&mut local.symbols);
+    inventory.imports.append(&mut local.imports);
+    inventory.functions.append(&mut local.functions);
+    inventory.structs.append(&mut local.structs);
+    inventory.diagnostics.append(&mut local.diagnostics);
 }
 
 fn selected(root: &Path, path: &Path, selections: &[PathBuf]) -> bool {
@@ -348,41 +433,15 @@ fn scan_file(
     if !stack.insert(path.to_path_buf()) {
         return;
     }
-    let relative = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
     inv.modules.push(Module {
         name: module.to_string(),
         target: target.to_string(),
         path: path.to_path_buf(),
         selected: selected_flag,
     });
-    let content = match preloaded.unwrap_or_else(|| std::fs::read_to_string(path)) {
-        Ok(c) => c,
-        Err(e) => {
-            if selected_flag {
-                inv.diagnostics.push(Diagnostic::new(
-                    "source-read",
-                    e.to_string(),
-                    Some(relative),
-                ));
-            }
-            stack.remove(path);
-            return;
-        }
-    };
-    let ast = match syn::parse_file(&content) {
-        Ok(a) => a,
-        Err(e) => {
-            if selected_flag {
-                inv.diagnostics.push(Diagnostic::new(
-                    "source-parse",
-                    e.to_string(),
-                    Some(relative),
-                ));
-            }
+    let ast = match read_source_ast(root, path, preloaded, selected_flag, inv) {
+        Some(ast) => ast,
+        None => {
             stack.remove(path);
             return;
         }
@@ -407,6 +466,61 @@ fn scan_file(
     stack.remove(path);
 }
 
+fn read_source_ast(
+    root: &Path,
+    path: &Path,
+    preloaded: Option<std::io::Result<String>>,
+    selected: bool,
+    inventory: &mut Inventory,
+) -> Option<syn::File> {
+    let relative = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let content = match preloaded.unwrap_or_else(|| std::fs::read_to_string(path)) {
+        Ok(content) => content,
+        Err(error) => {
+            if selected {
+                inventory.diagnostics.push(Diagnostic::new(
+                    "source-read",
+                    error.to_string(),
+                    Some(relative),
+                ));
+            }
+            return None;
+        }
+    };
+    match syn::parse_file(&content) {
+        Ok(ast) => Some(ast),
+        Err(error) => {
+            if selected {
+                inventory.diagnostics.push(Diagnostic::new(
+                    "source-parse",
+                    error.to_string(),
+                    Some(relative),
+                ));
+            }
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScanScope<'a> {
+    root: &'a Path,
+    path: &'a Path,
+    module_dir: &'a Path,
+    module: &'a str,
+    target: &'a str,
+    is_library: bool,
+    is_test: bool,
+    selected: bool,
+    selections: &'a [PathBuf],
+    features: &'a [String],
+    target_triple: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_items(
     root: &Path,
@@ -424,275 +538,286 @@ fn scan_items(
     inv: &mut Inventory,
     stack: &mut BTreeSet<PathBuf>,
 ) {
-    for item in items {
-        match cfg_active(item_attrs(item), features, target_triple, is_test) {
-            Some(true) => {}
-            Some(false) => continue,
-            None => {
-                if selected_flag {
-                    inv.diagnostics.push(Diagnostic::new(
-                        "cfg-unavailable",
-                        "cannot determine cfg for this item",
-                        Some(site(root, path, item.span()).path),
-                    ));
-                }
-                continue;
+    let scope = ScanScope {
+        root,
+        path,
+        module_dir,
+        module,
+        target,
+        is_library,
+        is_test,
+        selected: selected_flag,
+        selections,
+        features,
+        target_triple,
+    };
+    scan_items_scoped(&scope, items, inv, stack);
+}
+
+fn active_source(
+    scope: &ScanScope<'_>,
+    attrs: &[syn::Attribute],
+    span: Span,
+    label: &str,
+    inv: &mut Inventory,
+) -> bool {
+    match cfg_active(attrs, scope.features, scope.target_triple, scope.is_test) {
+        Some(active) => active,
+        None => {
+            if scope.selected {
+                inv.diagnostics.push(Diagnostic::new(
+                    "cfg-unavailable",
+                    format!("cannot determine cfg for this {label}"),
+                    Some(site(scope.root, scope.path, span).path),
+                ));
             }
+            false
+        }
+    }
+}
+
+fn scan_items_scoped(
+    scope: &ScanScope<'_>,
+    items: &[syn::Item],
+    inv: &mut Inventory,
+    stack: &mut BTreeSet<PathBuf>,
+) {
+    for item in items {
+        if !active_source(scope, item_attrs(item), item.span(), "item", inv) {
+            continue;
         }
         match item {
-            syn::Item::Mod(m) => {
-                let child = format!("{module}::{}", m.ident);
-                inv.symbols.insert((target.to_string(), child.clone()));
-                if let Some((_, contents)) = &m.content {
-                    inv.modules.push(Module {
-                        name: child.clone(),
-                        target: target.to_string(),
-                        path: path.to_path_buf(),
-                        selected: selected_flag,
-                    });
-                    scan_items(
-                        root,
-                        path,
-                        &module_dir.join(m.ident.to_string()),
-                        &child,
-                        target,
-                        is_library,
-                        is_test,
-                        selected_flag,
-                        selections,
-                        features,
-                        target_triple,
-                        contents,
-                        inv,
-                        stack,
-                    );
-                } else {
-                    let file = module_file(path, module_dir, m);
-                    let child_selected = selected(root, &file, selections);
-                    scan_file(
-                        root,
-                        &file,
-                        &child,
-                        target,
-                        is_library,
-                        is_test,
-                        child_selected,
-                        selections,
-                        features,
-                        target_triple,
-                        false,
-                        None,
-                        inv,
-                        stack,
-                    );
-                }
-            }
-            syn::Item::Use(u) => {
-                let mut paths = Vec::new();
-                use_paths(&u.tree, String::new(), &mut paths);
-                for (raw, alias) in paths {
-                    inv.imports.push(Import {
-                        from: module.to_string(),
-                        target: target.to_string(),
-                        raw,
-                        alias,
-                        public: matches!(u.vis, syn::Visibility::Public(_)),
-                        module_level: true,
-                        site: site(root, path, u.span()),
-                        selected: selected_flag,
-                    });
-                }
-            }
-            syn::Item::Fn(f) => {
-                inv.symbols
-                    .insert((target.to_string(), format!("{module}::{}", f.sig.ident)));
-                collect_block_imports(
-                    root,
-                    path,
-                    module,
-                    target,
-                    selected_flag,
-                    &f.block,
-                    &mut inv.imports,
-                );
-                inv.functions.push(function(
-                    root,
-                    path,
-                    module,
-                    &f.sig,
-                    &f.block,
-                    matches!(f.vis, syn::Visibility::Public(_)),
-                    is_library,
-                    is_test,
-                    selected_flag,
+            syn::Item::Mod(module) => scan_module(scope, module, inv, stack),
+            syn::Item::Use(import) => scan_use(scope, import, inv),
+            syn::Item::Fn(function_item) => {
+                let owner = scope.module.to_string();
+                inv.symbols.insert((
+                    scope.target.to_string(),
+                    format!("{owner}::{}", function_item.sig.ident),
                 ));
-                collect_nested_functions(
-                    root,
-                    path,
-                    &format!("{module}::{}", f.sig.ident),
-                    is_library,
-                    is_test,
-                    selected_flag,
-                    &f.block,
-                    &mut inv.functions,
+                record_function(
+                    scope,
+                    &owner,
+                    &function_item.sig,
+                    &function_item.block,
+                    matches!(function_item.vis, syn::Visibility::Public(_)),
+                    inv,
                 );
             }
-            syn::Item::Impl(implementation) => {
-                let owner = implementation
-                    .self_ty
-                    .to_token_stream()
-                    .to_string()
-                    .replace(' ', "");
-                for impl_item in &implementation.items {
-                    if let syn::ImplItem::Fn(f) = impl_item {
-                        match cfg_active(&f.attrs, features, target_triple, is_test) {
-                            Some(true) => {}
-                            Some(false) => continue,
-                            None => {
-                                if selected_flag {
-                                    inv.diagnostics.push(Diagnostic::new(
-                                        "cfg-unavailable",
-                                        "cannot determine cfg for this method",
-                                        Some(site(root, path, f.span()).path),
-                                    ));
-                                }
-                                continue;
-                            }
-                        }
-                        collect_block_imports(
-                            root,
-                            path,
-                            module,
-                            target,
-                            selected_flag,
-                            &f.block,
-                            &mut inv.imports,
-                        );
-                        inv.functions.push(function(
-                            root,
-                            path,
-                            &format!("{module}::{owner}"),
-                            &f.sig,
-                            &f.block,
-                            matches!(f.vis, syn::Visibility::Public(_))
-                                && implementation.trait_.is_none(),
-                            is_library,
-                            is_test,
-                            selected_flag,
-                        ));
-                        collect_nested_functions(
-                            root,
-                            path,
-                            &format!("{module}::{owner}::{}", f.sig.ident),
-                            is_library,
-                            is_test,
-                            selected_flag,
-                            &f.block,
-                            &mut inv.functions,
-                        );
-                    }
-                }
+            syn::Item::Impl(implementation) => scan_impl(scope, implementation, inv),
+            syn::Item::Trait(trait_item) => scan_trait(scope, trait_item, inv),
+            syn::Item::Struct(struct_item) => scan_struct(scope, struct_item, inv),
+            syn::Item::Enum(item) => {
+                inv.symbols.insert((
+                    scope.target.to_string(),
+                    format!("{}::{}", scope.module, item.ident),
+                ));
             }
-            syn::Item::Trait(t) => {
-                inv.symbols
-                    .insert((target.to_string(), format!("{module}::{}", t.ident)));
-                for trait_item in &t.items {
-                    if let syn::TraitItem::Fn(f) = trait_item
-                        && let Some(body) = &f.default
-                    {
-                        match cfg_active(&f.attrs, features, target_triple, is_test) {
-                            Some(true) => {}
-                            Some(false) => continue,
-                            None => {
-                                if selected_flag {
-                                    inv.diagnostics.push(Diagnostic::new(
-                                        "cfg-unavailable",
-                                        "cannot determine cfg for this trait method",
-                                        Some(site(root, path, f.span()).path),
-                                    ));
-                                }
-                                continue;
-                            }
-                        }
-                        collect_block_imports(
-                            root,
-                            path,
-                            module,
-                            target,
-                            selected_flag,
-                            body,
-                            &mut inv.imports,
-                        );
-                        inv.functions.push(function(
-                            root,
-                            path,
-                            &format!("{module}::{}", t.ident),
-                            &f.sig,
-                            body,
-                            true,
-                            is_library,
-                            is_test,
-                            selected_flag,
-                        ));
-                        collect_nested_functions(
-                            root,
-                            path,
-                            &format!("{module}::{}::{}", t.ident, f.sig.ident),
-                            is_library,
-                            is_test,
-                            selected_flag,
-                            body,
-                            &mut inv.functions,
-                        );
-                    }
-                }
+            syn::Item::Const(item) => {
+                inv.symbols.insert((
+                    scope.target.to_string(),
+                    format!("{}::{}", scope.module, item.ident),
+                ));
             }
-            syn::Item::Struct(s) => {
-                inv.symbols
-                    .insert((target.to_string(), format!("{module}::{}", s.ident)));
-                let mut status_field = None;
-                let mut option_fields = Vec::new();
-                if let syn::Fields::Named(fields) = &s.fields {
-                    for field in &fields.named {
-                        let Some(ident) = &field.ident else { continue };
-                        let name = ident.to_string();
-                        let ty = field.ty.to_token_stream().to_string();
-                        if matches!(name.as_str(), "status" | "state" | "phase") && ty == "String" {
-                            status_field = Some(name.clone());
-                        }
-                        if ty.starts_with("Option <") {
-                            option_fields.push(name);
-                        }
-                    }
-                }
-                inv.structs.push(StructFact {
-                    name: format!("{module}::{}", s.ident),
-                    site: site(root, path, s.span()),
-                    status_field,
-                    option_fields,
-                    module: module.to_string(),
-                    selected: selected_flag,
-                });
+            syn::Item::Type(item) => {
+                inv.symbols.insert((
+                    scope.target.to_string(),
+                    format!("{}::{}", scope.module, item.ident),
+                ));
             }
-            syn::Item::Enum(e) => {
-                inv.symbols
-                    .insert((target.to_string(), format!("{module}::{}", e.ident)));
-            }
-            syn::Item::Const(c) => {
-                inv.symbols
-                    .insert((target.to_string(), format!("{module}::{}", c.ident)));
-            }
-            syn::Item::Type(t) => {
-                inv.symbols
-                    .insert((target.to_string(), format!("{module}::{}", t.ident)));
-            }
-            syn::Item::Macro(m) => {
-                if selected_flag {
-                    inv.diagnostics.push(Diagnostic::new("macro-unavailable", "module-level macro may define imports or declarations; source analysis is incomplete", Some(site(root, path, m.span()).path)));
-                }
-            }
+            syn::Item::Macro(item) => scan_macro(scope, item, inv),
             _ => {}
         }
+    }
+}
+
+fn scan_module(
+    scope: &ScanScope<'_>,
+    item: &syn::ItemMod,
+    inv: &mut Inventory,
+    stack: &mut BTreeSet<PathBuf>,
+) {
+    let child = format!("{}::{}", scope.module, item.ident);
+    inv.symbols
+        .insert((scope.target.to_string(), child.clone()));
+    if let Some((_, contents)) = &item.content {
+        inv.modules.push(Module {
+            name: child.clone(),
+            target: scope.target.to_string(),
+            path: scope.path.to_path_buf(),
+            selected: scope.selected,
+        });
+        scan_items(
+            scope.root,
+            scope.path,
+            &scope.module_dir.join(item.ident.to_string()),
+            &child,
+            scope.target,
+            scope.is_library,
+            scope.is_test,
+            scope.selected,
+            scope.selections,
+            scope.features,
+            scope.target_triple,
+            contents,
+            inv,
+            stack,
+        );
+    } else {
+        let file = module_file(scope.path, scope.module_dir, item);
+        scan_file(
+            scope.root,
+            &file,
+            &child,
+            scope.target,
+            scope.is_library,
+            scope.is_test,
+            selected(scope.root, &file, scope.selections),
+            scope.selections,
+            scope.features,
+            scope.target_triple,
+            false,
+            None,
+            inv,
+            stack,
+        );
+    }
+}
+
+fn scan_use(scope: &ScanScope<'_>, item: &syn::ItemUse, inv: &mut Inventory) {
+    let mut paths = Vec::new();
+    use_paths(&item.tree, String::new(), &mut paths);
+    for (raw, alias) in paths {
+        inv.imports.push(Import {
+            from: scope.module.to_string(),
+            target: scope.target.to_string(),
+            raw,
+            alias,
+            public: matches!(item.vis, syn::Visibility::Public(_)),
+            module_level: true,
+            site: site(scope.root, scope.path, item.span()),
+            selected: scope.selected,
+        });
+    }
+}
+
+fn record_function(
+    scope: &ScanScope<'_>,
+    owner: &str,
+    sig: &syn::Signature,
+    body: &syn::Block,
+    is_public: bool,
+    inv: &mut Inventory,
+) {
+    collect_block_imports(
+        scope.root,
+        scope.path,
+        scope.module,
+        scope.target,
+        scope.selected,
+        body,
+        &mut inv.imports,
+    );
+    inv.functions.push(function(
+        scope.root,
+        scope.path,
+        owner,
+        sig,
+        body,
+        is_public,
+        scope.is_library,
+        scope.is_test,
+        scope.selected,
+    ));
+    collect_nested_functions(
+        scope.root,
+        scope.path,
+        &format!("{owner}::{}", sig.ident),
+        scope.is_library,
+        scope.is_test,
+        scope.selected,
+        body,
+        &mut inv.functions,
+    );
+}
+
+fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
+    let owner = format!(
+        "{}::{}",
+        scope.module,
+        item.self_ty.to_token_stream().to_string().replace(' ', "")
+    );
+    for member in &item.items {
+        let syn::ImplItem::Fn(method) = member else {
+            continue;
+        };
+        if !active_source(scope, &method.attrs, method.span(), "method", inv) {
+            continue;
+        }
+        record_function(
+            scope,
+            &owner,
+            &method.sig,
+            &method.block,
+            matches!(method.vis, syn::Visibility::Public(_)) && item.trait_.is_none(),
+            inv,
+        );
+    }
+}
+
+fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory) {
+    let owner = format!("{}::{}", scope.module, item.ident);
+    inv.symbols
+        .insert((scope.target.to_string(), owner.clone()));
+    for member in &item.items {
+        let syn::TraitItem::Fn(method) = member else {
+            continue;
+        };
+        let Some(body) = &method.default else {
+            continue;
+        };
+        if !active_source(scope, &method.attrs, method.span(), "trait method", inv) {
+            continue;
+        }
+        record_function(scope, &owner, &method.sig, body, true, inv);
+    }
+}
+
+fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventory) {
+    let name = format!("{}::{}", scope.module, item.ident);
+    inv.symbols.insert((scope.target.to_string(), name.clone()));
+    let mut status_field = None;
+    let mut option_fields = Vec::new();
+    if let syn::Fields::Named(fields) = &item.fields {
+        for field in &fields.named {
+            let Some(ident) = &field.ident else { continue };
+            let name = ident.to_string();
+            let ty = field.ty.to_token_stream().to_string();
+            if matches!(name.as_str(), "status" | "state" | "phase") && ty == "String" {
+                status_field = Some(name.clone());
+            }
+            if ty.starts_with("Option <") {
+                option_fields.push(name);
+            }
+        }
+    }
+    inv.structs.push(StructFact {
+        name,
+        site: site(scope.root, scope.path, item.span()),
+        status_field,
+        option_fields,
+        module: scope.module.to_string(),
+        selected: scope.selected,
+    });
+}
+
+fn scan_macro(scope: &ScanScope<'_>, item: &syn::ItemMacro, inv: &mut Inventory) {
+    if scope.selected && !(item.ident.is_some() && item.mac.path.is_ident("macro_rules")) {
+        inv.diagnostics.push(Diagnostic::new(
+            "macro-unavailable",
+            "module-level macro may define imports or declarations; source analysis is incomplete",
+            Some(site(scope.root, scope.path, item.span()).path),
+        ));
     }
 }
 

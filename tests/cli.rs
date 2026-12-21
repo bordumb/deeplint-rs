@@ -727,6 +727,39 @@ fn history_path_follows_parent_and_root_glob_chain() {
 }
 
 #[test]
+fn macro_rules_definition_alone_does_not_make_scan_partial() {
+    let fixture = project(
+        "macro_rules! build { () => { 1u8 } }\npub fn value() -> u8 { build!() }\n",
+        "",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 0);
+    assert_eq!(records.last().unwrap()["status"], "complete");
+}
+
+#[test]
+fn deeplint_workspace_scans_without_findings_or_gaps() {
+    let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["check", "--format", "ndjson"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap()["status"], "complete");
+    assert_eq!(records.last().unwrap()["advisories"], 0);
+    assert_eq!(records.last().unwrap()["diagnostics"], 0);
+}
+
+#[test]
 fn method_cfg_respects_target_and_unknown_conditions() {
     let fixture = project(
         r#"pub struct Runner;

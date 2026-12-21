@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::model::{Context, Finding, Function, Severity, Site};
+use crate::model::{Context, Finding, Function, Import, Severity, Site};
 use crate::source::Inventory;
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -73,26 +73,35 @@ fn prefix(prefix: &str, name: &str, separator: &str) -> bool {
 fn crate_dependencies(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
     for package in inv.packages.iter().filter(|p| p.selected) {
         for dep in &package.dependencies {
-            for policy in &config.crate_policies {
-                if policy.packages.contains(&package.name) && policy.forbidden.contains(&dep.name) {
-                    let Some(site) = &dep.site else {
-                        continue;
-                    };
-                    emit(
-                        out,
-                        config,
-                        context,
-                        "forbidden-crate-dependency",
-                        site,
-                        format!(
-                            "{} declares {} under policy {}. Investigate whether the dependency can move behind an adapter; retain it if this package owns the integration.",
-                            package.name, dep.name, policy.name
-                        ),
-                        json!({"policy":policy.name,"package":package.name,"dependency":dep.name,"rename":dep.rename,"kind":dep.kind,"optional":dep.optional,"target":dep.target}),
-                    );
-                }
-            }
+            check_crate_dependency(package, dep, config, context, out);
         }
+    }
+}
+
+fn check_crate_dependency(
+    package: &crate::source::Package,
+    dep: &crate::source::Dependency,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    let Some(site) = &dep.site else { return };
+    for policy in &config.crate_policies {
+        if !policy.packages.contains(&package.name) || !policy.forbidden.contains(&dep.name) {
+            continue;
+        }
+        emit(
+            out,
+            config,
+            context,
+            "forbidden-crate-dependency",
+            site,
+            format!(
+                "{} declares {} under policy {}. Investigate whether the dependency can move behind an adapter; retain it if this package owns the integration.",
+                package.name, dep.name, policy.name
+            ),
+            json!({"policy":policy.name,"package":package.name,"dependency":dep.name,"rename":dep.rename,"kind":dep.kind,"optional":dep.optional,"target":dep.target}),
+        );
     }
 }
 
@@ -103,102 +112,138 @@ struct Edge {
     site: Site,
 }
 
+type AliasMap = BTreeMap<(String, String, String), Vec<String>>;
+type ReexportMap = BTreeMap<(String, String), Vec<String>>;
+
+fn import_aliases(inv: &Inventory) -> AliasMap {
+    let mut aliases = BTreeMap::new();
+    for import in &inv.imports {
+        if let Some(alias) = &import.alias {
+            aliases
+                .entry((import.target.clone(), import.from.clone(), alias.clone()))
+                .or_insert_with(Vec::new)
+                .push(resolve_path(&import.from, &import.raw));
+        }
+    }
+    aliases
+}
+
+fn public_reexports(inv: &Inventory) -> ReexportMap {
+    let mut reexports = BTreeMap::new();
+    for import in inv.imports.iter().filter(|import| import.public) {
+        if let Some(alias) = &import.alias {
+            reexports
+                .entry((import.target.clone(), format!("{}::{alias}", import.from)))
+                .or_insert_with(Vec::new)
+                .push(resolve_path(&import.from, &import.raw));
+        }
+    }
+    reexports
+}
+
+fn resolved_import_path(import: &Import, aliases: &AliasMap, reexports: &ReexportMap) -> String {
+    let mut path = resolve_path(&import.from, &import.raw);
+    if let Some((head, tail)) = path.split_once("::") {
+        if let Some(destinations) =
+            aliases.get(&(import.target.clone(), import.from.clone(), head.to_string()))
+            && destinations.len() == 1
+        {
+            path = format!("{}::{tail}", destinations[0]);
+        }
+    } else if let Some(destinations) =
+        aliases.get(&(import.target.clone(), import.from.clone(), path.clone()))
+        && destinations.len() == 1
+    {
+        path = destinations[0].clone();
+    }
+    let mut seen = BTreeSet::new();
+    while seen.insert(path.clone()) {
+        let replacement = reexports
+            .iter()
+            .filter(|((target, exported), destinations)| {
+                *target == import.target && prefix(exported, &path, "::") && destinations.len() == 1
+            })
+            .max_by_key(|((_, exported), _)| exported.len());
+        let Some(((_, exported), destinations)) = replacement else {
+            break;
+        };
+        let next = format!("{}{}", destinations[0], &path[exported.len()..]);
+        if seen.contains(&next) {
+            break;
+        }
+        path = next;
+    }
+    path
+}
+
+fn check_module_policies(
+    import: &Import,
+    destination: &str,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    for policy in &config.module_policies {
+        if !policy
+            .modules
+            .iter()
+            .any(|module| prefix(module, &import.from, "::"))
+            || !policy
+                .forbidden
+                .iter()
+                .any(|module| prefix(module, destination, "::"))
+        {
+            continue;
+        }
+        emit(
+            out,
+            config,
+            context,
+            "forbidden-module-use",
+            &import.site,
+            format!(
+                "{} imports {} under policy {}. Investigate moving the use behind the intended boundary; retain it if this module owns the adapter.",
+                import.from, destination, policy.name
+            ),
+            json!({"policy":policy.name,"from_module":import.from,"to_module":destination,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
+        );
+    }
+}
+
 fn imports(
     inv: &Inventory,
     config: &Config,
     context: &Context,
     out: &mut Vec<Finding>,
 ) -> Vec<Edge> {
-    let mut aliases: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
-    for import in &inv.imports {
-        if let Some(alias) = &import.alias {
-            aliases
-                .entry((import.target.clone(), import.from.clone(), alias.clone()))
-                .or_default()
-                .push(resolve_path(&import.from, &import.raw));
-        }
-    }
-    let mut reexports: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for import in inv.imports.iter().filter(|import| import.public) {
-        if let Some(alias) = &import.alias {
-            reexports
-                .entry((import.target.clone(), format!("{}::{alias}", import.from)))
-                .or_default()
-                .push(resolve_path(&import.from, &import.raw));
-        }
+    let aliases = import_aliases(inv);
+    let reexports = public_reexports(inv);
+    let mut modules: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for module in &inv.modules {
+        modules
+            .entry(&module.target)
+            .or_default()
+            .insert(&module.name);
     }
     let mut edges = Vec::new();
-    for import in inv.imports.iter().filter(|i| i.selected) {
-        let names: BTreeSet<String> = inv
-            .modules
-            .iter()
-            .filter(|m| m.target == import.target)
-            .map(|m| m.name.clone())
-            .collect();
-        let mut path = resolve_path(&import.from, &import.raw);
-        if let Some((head, tail)) = path.split_once("::") {
-            if let Some(destinations) =
-                aliases.get(&(import.target.clone(), import.from.clone(), head.to_string()))
-                && destinations.len() == 1
-            {
-                path = format!("{}::{tail}", destinations[0]);
-            }
-        } else if let Some(destinations) =
-            aliases.get(&(import.target.clone(), import.from.clone(), path.clone()))
-            && destinations.len() == 1
-        {
-            path = destinations[0].clone();
-        }
-        let mut seen = BTreeSet::new();
-        while seen.insert(path.clone()) {
-            let replacement = reexports
-                .iter()
-                .filter(|((target, exported), destinations)| {
-                    *target == import.target
-                        && prefix(exported, &path, "::")
-                        && destinations.len() == 1
-                })
-                .max_by_key(|((_, exported), _)| exported.len());
-            let Some(((_, exported), destinations)) = replacement else {
-                break;
-            };
-            let next = format!("{}{}", destinations[0], &path[exported.len()..]);
-            if seen.contains(&next) {
-                break;
-            }
-            path = next;
-        }
-        if !names.contains(&path) && !inv.symbols.contains(&(import.target.clone(), path.clone())) {
-            continue;
-        }
-        let destination = names
-            .iter()
-            .filter(|m| prefix(m, &path, "::"))
-            .max_by_key(|m| m.len());
-        let Some(destination) = destination else {
+    for import in inv.imports.iter().filter(|import| import.selected) {
+        let Some(names) = modules.get(import.target.as_str()) else {
             continue;
         };
-        for policy in &config.module_policies {
-            if policy.modules.iter().any(|p| prefix(p, &import.from, "::"))
-                && policy
-                    .forbidden
-                    .iter()
-                    .any(|p| prefix(p, destination, "::"))
-            {
-                emit(
-                    out,
-                    config,
-                    context,
-                    "forbidden-module-use",
-                    &import.site,
-                    format!(
-                        "{} imports {} under policy {}. Investigate moving the use behind the intended boundary; retain it if this module owns the adapter.",
-                        import.from, destination, policy.name
-                    ),
-                    json!({"policy":policy.name,"from_module":import.from,"to_module":destination,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
-                );
-            }
+        let path = resolved_import_path(import, &aliases, &reexports);
+        if !names.contains(path.as_str())
+            && !inv.symbols.contains(&(import.target.clone(), path.clone()))
+        {
+            continue;
         }
+        let Some(destination) = names
+            .iter()
+            .filter(|name| prefix(name, &path, "::"))
+            .max_by_key(|name| name.len())
+        else {
+            continue;
+        };
+        check_module_policies(import, destination, config, context, out);
         if *destination != import.from {
             edges.push(Edge {
                 from: format!("{}|{}", import.target, import.from),
@@ -277,26 +322,44 @@ fn cycles(edges: &[Edge], config: &Config, context: &Context, out: &mut Vec<Find
         let mut path = Vec::new();
         let mut visited = BTreeSet::from([start.clone()]);
         if let Some(witness) = cycle_from(&start, &start, &graph, &mut visited, &mut path) {
-            let site = &witness[0].site;
-            let evidence: Vec<Value> = witness.iter().map(|e| json!({"from_module":module_display(&e.from),"to_module":module_display(&e.to),"target":module_target(&e.from),"path":e.site.path,"line":e.site.line})).collect();
-            emit(
-                out,
-                config,
-                context,
-                "module-use-cycle",
-                site,
-                format!(
-                    "Resolved imports form a cycle through {}. Investigate a shared owner for the exchanged behavior; retain the modules if the mutual dependency is deliberate and clearer than extraction.",
-                    members
-                        .iter()
-                        .map(|m| module_display(m))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                json!({"members":members.iter().map(|m| module_display(m)).collect::<Vec<_>>(),"target":module_target(&start),"edges":evidence}),
-            );
+            emit_cycle(&members, &start, &witness, config, context, out);
         }
     }
+}
+
+fn emit_cycle(
+    members: &BTreeSet<String>,
+    start: &str,
+    witness: &[Edge],
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    let evidence: Vec<Value> = witness
+        .iter()
+        .map(|edge| {
+            json!({
+                "from_module":module_display(&edge.from),"to_module":module_display(&edge.to),
+                "target":module_target(&edge.from),"path":edge.site.path,"line":edge.site.line
+            })
+        })
+        .collect();
+    let names: Vec<_> = members
+        .iter()
+        .map(|member| module_display(member))
+        .collect();
+    emit(
+        out,
+        config,
+        context,
+        "module-use-cycle",
+        &witness[0].site,
+        format!(
+            "Resolved imports form a cycle through {}. Investigate a shared owner for the exchanged behavior; retain the modules if the mutual dependency is deliberate and clearer than extraction.",
+            names.join(", ")
+        ),
+        json!({"members":names,"target":module_target(start),"edges":evidence}),
+    );
 }
 
 fn module_display(identity: &str) -> &str {
@@ -351,6 +414,14 @@ fn function_rules(
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
+    length_and_depth(f, config, context, out);
+    error_string_rule(f, config, context, out);
+    wrapper_rule(f, inv, config, context, out);
+    hot_path_rules(f, config, context, out);
+    outcome_rules(f, config, context, out);
+}
+
+fn length_and_depth(f: &Function, config: &Config, context: &Context, out: &mut Vec<Finding>) {
     let lines = f.end_line.saturating_sub(f.site.line) + 1;
     if lines >= 60 {
         emit(
@@ -381,76 +452,98 @@ fn function_rules(
             json!({"owner":f.name,"depth":depth.max,"constructs":depth.best}),
         );
     }
-    if f.is_public && f.is_library && returns_string_result(&f.output) {
-        let mut conversions = ErrorStringSites::default();
-        conversions.visit_block(&f.body);
-        if let Some(span) = conversions.sites.first() {
+}
+
+fn error_string_rule(f: &Function, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    if !f.is_public || !f.is_library || !returns_string_result(&f.output) {
+        return;
+    }
+    let mut conversions = ErrorStringSites::default();
+    conversions.visit_block(&f.body);
+    let Some(span) = conversions.sites.first() else {
+        return;
+    };
+    let site = span_site(f, *span);
+    emit(
+        out,
+        config,
+        context,
+        "error-string-erasure",
+        &site,
+        format!(
+            "{} converts a result error to text. Investigate whether callers need a structured cause or partial outcome; keep text at a presentation boundary.",
+            f.name
+        ),
+        json!({"owner":f.name,"signature_result":f.output.to_token_stream().to_string(),"conversion_line":site.line}),
+    );
+}
+
+fn wrapper_rule(
+    f: &Function,
+    inv: &Inventory,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    if !f.is_public
+        || f.body.stmts.len() != 1
+        || config.review.compatibility_facades.contains(&f.name)
+    {
+        return;
+    }
+    let statement = &f.body.stmts[0];
+    let Some(callee) = forwarded_callee(f, statement, inv) else {
+        return;
+    };
+    emit(
+        out,
+        config,
+        context,
+        "pass-through-wrapper",
+        &f.site,
+        format!(
+            "{} only forwards a call. Investigate whether callers would be clearer using the target directly; retain this wrapper if it owns a stable compatibility boundary.",
+            f.name
+        ),
+        json!({"owner":f.name,"callee":callee,"call_line":statement.span().start().line,"body":statement.to_token_stream().to_string()}),
+    );
+}
+
+fn hot_path_rules(f: &Function, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    for policy in &config.hot_path_policies {
+        if !policy.functions.contains(&f.name) {
+            continue;
+        }
+        for collection in &policy.collections {
+            if !f.params.contains(collection) {
+                continue;
+            }
+            let mut scans = CollectionScans {
+                collection,
+                sites: Vec::new(),
+            };
+            scans.visit_block(&f.body);
+            let Some(span) = scans.sites.first() else {
+                continue;
+            };
             let site = span_site(f, *span);
             emit(
                 out,
                 config,
                 context,
-                "error-string-erasure",
+                "hot-path-collection-scan",
                 &site,
                 format!(
-                    "{} converts a result error to text. Investigate whether callers need a structured cause or partial outcome; keep text at a presentation boundary.",
-                    f.name
+                    "{} scans {} on a named hot path. Measure decoded records and latency as history grows; retain the scan if its bound is fixed or required for verification.",
+                    f.name, collection
                 ),
-                json!({"owner":f.name,"signature_result":f.output.to_token_stream().to_string(),"conversion_line":site.line}),
+                json!({"policy":policy.name,"owner":f.name,"collection":collection,"scan_line":site.line}),
             );
         }
     }
-    if f.is_public
-        && f.body.stmts.len() == 1
-        && !config.review.compatibility_facades.contains(&f.name)
-    {
-        let statement = &f.body.stmts[0];
-        let text = statement.to_token_stream().to_string();
-        let called = forwarded_callee(f, statement, inv);
-        if let Some(callee) = called {
-            emit(
-                out,
-                config,
-                context,
-                "pass-through-wrapper",
-                &f.site,
-                format!(
-                    "{} only forwards a call. Investigate whether callers would be clearer using the target directly; retain this wrapper if it owns a stable compatibility boundary.",
-                    f.name
-                ),
-                json!({"owner":f.name,"callee":callee,"call_line":statement.span().start().line,"body":text}),
-            );
-        }
-    }
-    for policy in &config.hot_path_policies {
-        if policy.functions.contains(&f.name) {
-            for collection in &policy.collections {
-                if f.params.contains(collection) {
-                    let mut scans = CollectionScans {
-                        collection,
-                        sites: Vec::new(),
-                    };
-                    scans.visit_block(&f.body);
-                    let Some(span) = scans.sites.first() else {
-                        continue;
-                    };
-                    let site = span_site(f, *span);
-                    emit(
-                        out,
-                        config,
-                        context,
-                        "hot-path-collection-scan",
-                        &site,
-                        format!(
-                            "{} scans {} on a named hot path. Measure decoded records and latency as history grows; retain the scan if its bound is fixed or required for verification.",
-                            f.name, collection
-                        ),
-                        json!({"policy":policy.name,"owner":f.name,"collection":collection,"scan_line":site.line}),
-                    );
-                }
-            }
-        }
-    }
+}
+
+fn outcome_rules(f: &Function, config: &Config, context: &Context, out: &mut Vec<Finding>) {
     for policy in &config.outcome_policies {
         if !policy.functions.contains(&f.name) {
             continue;
@@ -574,88 +667,133 @@ impl<'ast> Visit<'ast> for Calls {
     fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
 }
 
-fn history_paths(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
-    let imports = ImportScopes::new(inv);
+type FunctionMap<'a> = BTreeMap<&'a str, &'a Function>;
+type CallGraph<'a> = BTreeMap<&'a str, Vec<(String, Site)>>;
+
+fn unique_functions(inv: &Inventory) -> FunctionMap<'_> {
     let mut occurrences = BTreeMap::new();
-    for function in inv.functions.iter().filter(|f| f.selected) {
+    for function in inv.functions.iter().filter(|function| function.selected) {
         *occurrences.entry(function.name.as_str()).or_insert(0usize) += 1;
     }
-    let functions: BTreeMap<&str, &Function> = inv
-        .functions
+    inv.functions
         .iter()
-        .filter(|f| f.selected && occurrences.get(f.name.as_str()) == Some(&1))
-        .map(|f| (f.name.as_str(), f))
-        .collect();
-    let mut graph: BTreeMap<&str, Vec<(String, Site)>> = BTreeMap::new();
-    for function in functions.values() {
-        let mut calls = Calls::default();
-        calls.visit_block(&function.body);
-        let module = inv
-            .modules
-            .iter()
-            .filter(|candidate| prefix(&candidate.name, &function.name, "::"))
-            .max_by_key(|candidate| candidate.name.len())
-            .map_or("", |candidate| candidate.name.as_str());
-        let owner = function
-            .name
-            .rsplit_once("::")
-            .map_or("", |(owner, _)| owner);
-        let mut edges = Vec::new();
-        for (raw, span) in calls.paths {
-            if let Some(destination) = resolved_call(module, &raw, &functions, &imports) {
-                edges.push((destination, span_site(function, span)));
-            }
+        .filter(|function| function.selected && occurrences.get(function.name.as_str()) == Some(&1))
+        .map(|function| (function.name.as_str(), function))
+        .collect()
+}
+
+fn call_edges(
+    function: &Function,
+    inv: &Inventory,
+    functions: &FunctionMap<'_>,
+    imports: &ImportScopes,
+) -> Vec<(String, Site)> {
+    let mut calls = Calls::default();
+    calls.visit_block(&function.body);
+    let module = inv
+        .modules
+        .iter()
+        .filter(|candidate| prefix(&candidate.name, &function.name, "::"))
+        .max_by_key(|candidate| candidate.name.len())
+        .map_or("", |candidate| candidate.name.as_str());
+    let owner = function
+        .name
+        .rsplit_once("::")
+        .map_or("", |(owner, _)| owner);
+    let mut edges = Vec::new();
+    for (raw, span) in calls.paths {
+        if let Some(destination) = resolved_call(module, &raw, functions, imports) {
+            edges.push((destination, span_site(function, span)));
         }
-        for (method, span) in calls.methods {
-            let destination = format!("{owner}::{method}");
-            if functions.contains_key(destination.as_str()) {
-                edges.push((destination, span_site(function, span)));
-            }
-        }
-        edges.sort_by(|a, b| (&a.0, &a.1.path, a.1.line).cmp(&(&b.0, &b.1.path, b.1.line)));
-        graph.insert(&function.name, edges);
     }
-    for policy in &config.history_path_policies {
-        for request in &policy.requests {
-            if !functions.contains_key(request.as_str()) {
+    for (method, span) in calls.methods {
+        let destination = format!("{owner}::{method}");
+        if functions.contains_key(destination.as_str()) {
+            edges.push((destination, span_site(function, span)));
+        }
+    }
+    edges.sort_by(|a, b| (&a.0, &a.1.path, a.1.line).cmp(&(&b.0, &b.1.path, b.1.line)));
+    edges
+}
+
+fn history_graph<'a>(
+    inv: &Inventory,
+    functions: &FunctionMap<'a>,
+    imports: &ImportScopes,
+) -> CallGraph<'a> {
+    functions
+        .values()
+        .map(|function| {
+            (
+                function.name.as_str(),
+                call_edges(function, inv, functions, imports),
+            )
+        })
+        .collect()
+}
+
+fn shortest_scanner_path(
+    request: &str,
+    scanners: &[String],
+    graph: &CallGraph<'_>,
+) -> Option<(Vec<String>, Vec<Site>)> {
+    let mut queue = VecDeque::from([(
+        request.to_string(),
+        vec![request.to_string()],
+        Vec::<Site>::new(),
+    )]);
+    let mut seen = BTreeSet::new();
+    while let Some((current, path, sites)) = queue.pop_front() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        if path.len() > 1 && scanners.contains(&current) {
+            return Some((path, sites));
+        }
+        for (next, site) in graph.get(current.as_str()).into_iter().flatten() {
+            if seen.contains(next) {
                 continue;
             }
-            let mut queue =
-                VecDeque::from([(request.clone(), vec![request.clone()], Vec::<Site>::new())]);
-            let mut seen = BTreeSet::new();
-            while let Some((current, path, sites)) = queue.pop_front() {
-                if !seen.insert(current.clone()) {
-                    continue;
-                }
-                if path.len() > 1 && policy.scanners.contains(&current) {
-                    let site = sites
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| functions[request.as_str()].site.clone());
-                    emit(
-                        out,
-                        config,
-                        context,
-                        "request-history-scan-path",
-                        &site,
-                        format!(
-                            "{} reaches configured full-history scanner {}. Measure decoded records as history grows; retain this path for bounded verification or startup replay when required.",
-                            request, current
-                        ),
-                        json!({"policy":policy.name,"owner":request,"scanner":current,"call_path":path,"call_sites":sites.iter().map(|s| json!({"path":s.path,"line":s.line,"column":s.column})).collect::<Vec<_>>(),"policy_assumption":"scanner reads full history"}),
-                    );
-                    break;
-                }
-                for (next, site) in graph.get(current.as_str()).into_iter().flatten() {
-                    if !seen.contains(next) {
-                        let mut next_path = path.clone();
-                        next_path.push(next.clone());
-                        let mut next_sites = sites.clone();
-                        next_sites.push(site.clone());
-                        queue.push_back((next.clone(), next_path, next_sites));
-                    }
-                }
-            }
+            let mut next_path = path.clone();
+            next_path.push(next.clone());
+            let mut next_sites = sites.clone();
+            next_sites.push(site.clone());
+            queue.push_back((next.clone(), next_path, next_sites));
+        }
+    }
+    None
+}
+
+fn history_paths(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let imports = ImportScopes::new(inv);
+    let functions = unique_functions(inv);
+    let graph = history_graph(inv, &functions, &imports);
+    for policy in &config.history_path_policies {
+        for request in &policy.requests {
+            let Some(function) = functions.get(request.as_str()) else {
+                continue;
+            };
+            let Some((path, sites)) = shortest_scanner_path(request, &policy.scanners, &graph)
+            else {
+                continue;
+            };
+            let scanner = path.last().expect("scanner path is nonempty");
+            let site = sites
+                .first()
+                .cloned()
+                .unwrap_or_else(|| function.site.clone());
+            emit(
+                out,
+                config,
+                context,
+                "request-history-scan-path",
+                &site,
+                format!(
+                    "{} reaches configured full-history scanner {}. Measure decoded records as history grows; retain this path for bounded verification or startup replay when required.",
+                    request, scanner
+                ),
+                json!({"policy":policy.name,"owner":request,"scanner":scanner,"call_path":path,"call_sites":sites.iter().map(|site| json!({"path":site.path,"line":site.line,"column":site.column})).collect::<Vec<_>>(),"policy_assumption":"scanner reads full history"}),
+            );
         }
     }
 }
@@ -1076,14 +1214,21 @@ fn lifecycle_pair(
     Some((value.value(), literal.span().start().line))
 }
 
-fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
-    let candidates: Vec<(&Function, Vec<String>)> = inv
-        .functions
+type SimilarityCandidate<'a> = (&'a Function, Vec<String>);
+type SimilarityMatch<'a> = (f64, &'a Function, &'a Function);
+
+fn similarity_candidates(inv: &Inventory) -> Vec<SimilarityCandidate<'_>> {
+    inv.functions
         .iter()
-        .filter(|f| f.selected && !f.is_test && own_statements(f).len() >= 8)
-        .map(|f| (f, normalized(f)))
-        .filter(|(_, t)| t.len() >= 30)
-        .collect();
+        .filter(|function| {
+            function.selected && !function.is_test && own_statements(function).len() >= 8
+        })
+        .map(|function| (function, normalized(function)))
+        .filter(|(_, tokens)| tokens.len() >= 30)
+        .collect()
+}
+
+fn candidate_pairs(candidates: &[SimilarityCandidate<'_>]) -> BTreeSet<(usize, usize)> {
     let mut index: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for (position, (_, tokens)) in candidates.iter().enumerate() {
         for window in tokens.windows(5) {
@@ -1101,19 +1246,27 @@ fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec
             }
         }
     }
+    pairs
+}
+
+fn scored_pairs<'a>(
+    candidates: &[SimilarityCandidate<'a>],
+    pairs: BTreeSet<(usize, usize)>,
+    config: &Config,
+) -> Vec<SimilarityMatch<'a>> {
     let mut matches = Vec::new();
     for (left, right) in pairs {
         let (a_function, a) = &candidates[left];
         let (b_function, b) = &candidates[right];
-        if config
+        let exempt = config
             .review
             .independent_similarity_pairs
             .iter()
             .any(|pair| {
                 (pair[0] == a_function.name && pair[1] == b_function.name)
                     || (pair[1] == a_function.name && pair[0] == b_function.name)
-            })
-        {
+            });
+        if exempt {
             continue;
         }
         let ratio = a.len().min(b.len()) as f64 / a.len().max(b.len()) as f64;
@@ -1129,6 +1282,15 @@ fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec
         b.0.total_cmp(&a.0)
             .then_with(|| (&a.1.name, &a.2.name).cmp(&(&b.1.name, &b.2.name)))
     });
+    matches
+}
+
+fn emit_similarity_matches(
+    matches: Vec<SimilarityMatch<'_>>,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for (score, left, right) in matches {
         let left_key = format!("{}:{}:{}", left.site.path, left.site.line, left.name);
@@ -1158,6 +1320,13 @@ fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec
             json!({"left":{"name":left.name,"path":left.site.path,"start_line":left.site.line,"end_line":left.end_line},"right":{"name":right.name,"path":right.site.path,"start_line":right.site.line,"end_line":right.end_line},"score":score,"matching_statements":matching_statements(left,right),"differing_literals":differing_literals(left,right),"differing_calls":differing_calls(left,right)}),
         );
     }
+}
+
+fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let candidates = similarity_candidates(inv);
+    let pairs = candidate_pairs(&candidates);
+    let matches = scored_pairs(&candidates, pairs, config);
+    emit_similarity_matches(matches, config, context, out);
 }
 
 fn normalized(f: &Function) -> Vec<String> {
