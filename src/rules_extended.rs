@@ -961,7 +961,7 @@ fn library_panic_surface(
     for f in inv
         .functions
         .iter()
-        .filter(|f| f.selected && f.is_library && !f.is_test)
+        .filter(|f| f.selected && f.is_library && !f.is_test && !f.is_index_impl)
     {
         let mut visitor = PanicCollector::default();
         visitor.visit_block(&f.body);

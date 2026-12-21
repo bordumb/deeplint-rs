@@ -1107,27 +1107,36 @@ fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
     facts::collect_trait_validator(scope.module, scope.selected, item, &mut inv.validators);
     let base_ty = facts::impl_base_ty(item);
     let impl_hidden = scope.module_is_doc_hidden || facts::is_doc_hidden(&item.attrs);
+    let is_index_impl = item.trait_.as_ref().is_some_and(|(_, p, _)| {
+        p.segments
+            .last()
+            .is_some_and(|s| s.ident == "Index" || s.ident == "IndexMut")
+    });
+    let mctx = ImplMethodCtx {
+        owner: &owner,
+        base_ty: &base_ty,
+        is_inherent: item.trait_.is_none(),
+        impl_hidden,
+        is_index_impl,
+    };
     for member in &item.items {
         if let syn::ImplItem::Fn(method) = member {
-            scan_impl_method(
-                scope,
-                &owner,
-                &base_ty,
-                item.trait_.is_none(),
-                impl_hidden,
-                method,
-                inv,
-            );
+            scan_impl_method(scope, &mctx, method, inv);
         }
     }
 }
 
-fn scan_impl_method(
-    scope: &ScanScope<'_>,
-    owner: &str,
-    base_ty: &str,
+struct ImplMethodCtx<'a> {
+    owner: &'a str,
+    base_ty: &'a str,
     is_inherent: bool,
     impl_hidden: bool,
+    is_index_impl: bool,
+}
+
+fn scan_impl_method(
+    scope: &ScanScope<'_>,
+    mctx: &ImplMethodCtx<'_>,
     method: &syn::ImplItemFn,
     inv: &mut Inventory,
 ) {
@@ -1136,25 +1145,31 @@ fn scan_impl_method(
     if !active_source(scope, &method.attrs, method.span(), "method", inv) {
         return;
     }
-    if is_inherent {
+    if mctx.is_inherent {
         facts::collect_method_validator(
             scope.module,
-            base_ty,
+            mctx.base_ty,
             scope.selected,
             method,
             &mut inv.validators,
         );
     }
     facts::collect_allow_attrs(&ctx, &method.attrs, &mut inv.allow_attrs);
+    let idx = inv.functions.len();
     record_function(
         scope,
-        owner,
+        mctx.owner,
         &method.sig,
         &method.block,
-        matches!(method.vis, syn::Visibility::Public(_)) && is_inherent,
-        impl_hidden || facts::is_doc_hidden(&method.attrs),
+        matches!(method.vis, syn::Visibility::Public(_)) && mctx.is_inherent,
+        mctx.impl_hidden || facts::is_doc_hidden(&method.attrs),
         inv,
     );
+    if mctx.is_index_impl
+        && let Some(pushed) = inv.functions.get_mut(idx)
+    {
+        pushed.is_index_impl = true;
+    }
 }
 
 fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory) {
@@ -1618,6 +1633,7 @@ fn function(
             }),
         is_public,
         is_doc_hidden,
+        is_index_impl: false,
         is_library: ctx.is_library,
         is_test: ctx.is_test,
         is_async: sig.asyncness.is_some(),

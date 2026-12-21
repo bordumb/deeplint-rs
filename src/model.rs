@@ -150,6 +150,7 @@ pub struct Function {
     pub end_line: usize,
     pub is_public: bool,
     pub is_doc_hidden: bool,
+    pub is_index_impl: bool,
     pub is_library: bool,
     pub is_test: bool,
     pub is_async: bool,

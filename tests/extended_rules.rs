@@ -901,3 +901,33 @@ mod api {
     assert_eq!(exit, 0);
     assert!(findings(&records, "module-use-cycle").is_empty());
 }
+
+#[test]
+fn index_trait_impls_are_exempt_from_library_panic_surface() {
+    let fixture = project(
+        r#"
+use std::ops::{Index, IndexMut};
+pub struct Table(Vec<u8>);
+impl Index<usize> for Table {
+    type Output = u8;
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.0.get(idx).expect("index out of bounds")
+    }
+}
+impl IndexMut<usize> for Table {
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        self.0.get_mut(idx).expect("index out of bounds")
+    }
+}
+impl Table {
+    pub fn first(&self) -> u8 { *self.0.first().unwrap() }
+}
+"#,
+        "",
+    );
+    let (exit, records) = run(fixture.path());
+    assert_eq!(exit, 0);
+    let panics = findings(&records, "library-panic-surface");
+    assert_eq!(panics.len(), 1);
+    assert_eq!(panics[0]["evidence"]["owner"], "fixture::Table::first");
+}
