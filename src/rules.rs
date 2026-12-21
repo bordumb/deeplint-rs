@@ -1,0 +1,1337 @@
+use crate::config::Config;
+use crate::model::{Context, Finding, Function, Severity, Site};
+use crate::source::Inventory;
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use syn::spanned::Spanned;
+use syn::visit::Visit;
+
+pub fn evaluate(inv: &Inventory, config: &Config, context: &Context) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    crate_dependencies(inv, config, context, &mut findings);
+    let edges = imports(inv, config, context, &mut findings);
+    cycles(&edges, config, context, &mut findings);
+    for function in inv.functions.iter().filter(|f| f.selected) {
+        function_rules(function, inv, config, context, &mut findings);
+    }
+    lifecycle(inv, config, context, &mut findings);
+    history_paths(inv, config, context, &mut findings);
+    similarity(inv, config, context, &mut findings);
+    findings.sort_by(|a, b| {
+        (&a.path, a.line, a.column, a.rule, &a.message)
+            .cmp(&(&b.path, b.line, b.column, b.rule, &b.message))
+            .then_with(|| a.evidence.to_string().cmp(&b.evidence.to_string()))
+    });
+    findings.dedup_by(|a, b| {
+        a.path == b.path
+            && a.line == b.line
+            && a.column == b.column
+            && a.rule == b.rule
+            && a.severity == b.severity
+            && a.message == b.message
+            && a.evidence == b.evidence
+    });
+    findings
+}
+
+fn emit(
+    out: &mut Vec<Finding>,
+    config: &Config,
+    context: &Context,
+    rule: &'static str,
+    site: &Site,
+    message: String,
+    mut evidence: Value,
+) {
+    let severity = config.severity(rule);
+    if severity == Severity::Off || config.ignored(rule, &site.path) {
+        return;
+    }
+    evidence["context"] = json!(context);
+    out.push(Finding {
+        schema_version: 1,
+        record_type: "finding",
+        rule,
+        severity: severity.as_str(),
+        path: site.path.clone(),
+        line: site.line,
+        column: site.column,
+        message,
+        evidence,
+    });
+}
+
+fn prefix(prefix: &str, name: &str, separator: &str) -> bool {
+    name == prefix
+        || name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(separator))
+}
+
+fn crate_dependencies(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    for package in inv.packages.iter().filter(|p| p.selected) {
+        for dep in &package.dependencies {
+            for policy in &config.crate_policies {
+                if policy.packages.contains(&package.name) && policy.forbidden.contains(&dep.name) {
+                    let Some(site) = &dep.site else {
+                        continue;
+                    };
+                    emit(
+                        out,
+                        config,
+                        context,
+                        "forbidden-crate-dependency",
+                        site,
+                        format!(
+                            "{} declares {} under policy {}. Investigate whether the dependency can move behind an adapter; retain it if this package owns the integration.",
+                            package.name, dep.name, policy.name
+                        ),
+                        json!({"policy":policy.name,"package":package.name,"dependency":dep.name,"rename":dep.rename,"kind":dep.kind,"optional":dep.optional,"target":dep.target}),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Edge {
+    from: String,
+    to: String,
+    site: Site,
+}
+
+fn imports(
+    inv: &Inventory,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) -> Vec<Edge> {
+    let mut aliases: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    for import in &inv.imports {
+        if let Some(alias) = &import.alias {
+            aliases
+                .entry((import.target.clone(), import.from.clone(), alias.clone()))
+                .or_default()
+                .push(resolve_path(&import.from, &import.raw));
+        }
+    }
+    let mut reexports: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for import in inv.imports.iter().filter(|import| import.public) {
+        if let Some(alias) = &import.alias {
+            reexports
+                .entry((import.target.clone(), format!("{}::{alias}", import.from)))
+                .or_default()
+                .push(resolve_path(&import.from, &import.raw));
+        }
+    }
+    let mut edges = Vec::new();
+    for import in inv.imports.iter().filter(|i| i.selected) {
+        let names: BTreeSet<String> = inv
+            .modules
+            .iter()
+            .filter(|m| m.target == import.target)
+            .map(|m| m.name.clone())
+            .collect();
+        let mut path = resolve_path(&import.from, &import.raw);
+        if let Some((head, tail)) = path.split_once("::") {
+            if let Some(destinations) =
+                aliases.get(&(import.target.clone(), import.from.clone(), head.to_string()))
+                && destinations.len() == 1
+            {
+                path = format!("{}::{tail}", destinations[0]);
+            }
+        } else if let Some(destinations) =
+            aliases.get(&(import.target.clone(), import.from.clone(), path.clone()))
+            && destinations.len() == 1
+        {
+            path = destinations[0].clone();
+        }
+        let mut seen = BTreeSet::new();
+        while seen.insert(path.clone()) {
+            let replacement = reexports
+                .iter()
+                .filter(|((target, exported), destinations)| {
+                    *target == import.target
+                        && prefix(exported, &path, "::")
+                        && destinations.len() == 1
+                })
+                .max_by_key(|((_, exported), _)| exported.len());
+            let Some(((_, exported), destinations)) = replacement else {
+                break;
+            };
+            let next = format!("{}{}", destinations[0], &path[exported.len()..]);
+            if seen.contains(&next) {
+                break;
+            }
+            path = next;
+        }
+        if !names.contains(&path) && !inv.symbols.contains(&(import.target.clone(), path.clone())) {
+            continue;
+        }
+        let destination = names
+            .iter()
+            .filter(|m| prefix(m, &path, "::"))
+            .max_by_key(|m| m.len());
+        let Some(destination) = destination else {
+            continue;
+        };
+        for policy in &config.module_policies {
+            if policy.modules.iter().any(|p| prefix(p, &import.from, "::"))
+                && policy
+                    .forbidden
+                    .iter()
+                    .any(|p| prefix(p, destination, "::"))
+            {
+                emit(
+                    out,
+                    config,
+                    context,
+                    "forbidden-module-use",
+                    &import.site,
+                    format!(
+                        "{} imports {} under policy {}. Investigate moving the use behind the intended boundary; retain it if this module owns the adapter.",
+                        import.from, destination, policy.name
+                    ),
+                    json!({"policy":policy.name,"from_module":import.from,"to_module":destination,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
+                );
+            }
+        }
+        if *destination != import.from {
+            edges.push(Edge {
+                from: format!("{}|{}", import.target, import.from),
+                to: format!("{}|{}", import.target, destination),
+                site: import.site.clone(),
+            });
+        }
+    }
+    edges
+}
+
+fn resolve_path(from: &str, raw: &str) -> String {
+    let mut parts: Vec<&str> = from.split("::").collect();
+    let mut path = raw;
+    if let Some(rest) = path.strip_prefix("crate::") {
+        return format!("{}::{rest}", parts[0]);
+    }
+    if let Some(rest) = path.strip_prefix("self::") {
+        return format!("{from}::{rest}");
+    }
+    while let Some(rest) = path.strip_prefix("super::") {
+        parts.pop();
+        path = rest;
+    }
+    if path != raw {
+        return format!("{}::{path}", parts.join("::"));
+    }
+    path.to_string()
+}
+
+fn cycles(edges: &[Edge], config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let mut graph: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
+    for edge in edges {
+        graph
+            .entry(edge.from.clone())
+            .or_default()
+            .push(edge.clone());
+    }
+    for values in graph.values_mut() {
+        values.sort_by(|a, b| {
+            (&a.to, &a.site.path, a.site.line).cmp(&(&b.to, &b.site.path, b.site.line))
+        });
+    }
+    let nodes: BTreeSet<String> = edges
+        .iter()
+        .flat_map(|e| [e.from.clone(), e.to.clone()])
+        .collect();
+    let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for edge in edges {
+        reverse
+            .entry(edge.to.clone())
+            .or_default()
+            .push(edge.from.clone());
+    }
+    let mut assigned = BTreeSet::new();
+    for start in nodes {
+        if assigned.contains(&start) {
+            continue;
+        }
+        let forward = reachable(&start, |node| {
+            graph
+                .get(node)
+                .into_iter()
+                .flatten()
+                .map(|e| e.to.clone())
+                .collect()
+        });
+        let backward = reachable(&start, |node| {
+            reverse.get(node).cloned().unwrap_or_default()
+        });
+        let members: BTreeSet<String> = forward.intersection(&backward).cloned().collect();
+        assigned.extend(members.iter().cloned());
+        if members.len() < 2 {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut visited = BTreeSet::from([start.clone()]);
+        if let Some(witness) = cycle_from(&start, &start, &graph, &mut visited, &mut path) {
+            let site = &witness[0].site;
+            let evidence: Vec<Value> = witness.iter().map(|e| json!({"from_module":module_display(&e.from),"to_module":module_display(&e.to),"target":module_target(&e.from),"path":e.site.path,"line":e.site.line})).collect();
+            emit(
+                out,
+                config,
+                context,
+                "module-use-cycle",
+                site,
+                format!(
+                    "Resolved imports form a cycle through {}. Investigate a shared owner for the exchanged behavior; retain the modules if the mutual dependency is deliberate and clearer than extraction.",
+                    members
+                        .iter()
+                        .map(|m| module_display(m))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                json!({"members":members.iter().map(|m| module_display(m)).collect::<Vec<_>>(),"target":module_target(&start),"edges":evidence}),
+            );
+        }
+    }
+}
+
+fn module_display(identity: &str) -> &str {
+    identity
+        .split_once('|')
+        .map_or(identity, |(_, module)| module)
+}
+fn module_target(identity: &str) -> &str {
+    identity.split_once('|').map_or("", |(target, _)| target)
+}
+
+fn reachable(start: &str, neighbors: impl Fn(&str) -> Vec<String>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![start.to_string()];
+    while let Some(node) = pending.pop() {
+        if seen.insert(node.clone()) {
+            pending.extend(neighbors(&node));
+        }
+    }
+    seen
+}
+
+fn cycle_from(
+    start: &str,
+    current: &str,
+    graph: &BTreeMap<String, Vec<Edge>>,
+    visited: &mut BTreeSet<String>,
+    path: &mut Vec<Edge>,
+) -> Option<Vec<Edge>> {
+    for edge in graph.get(current).into_iter().flatten() {
+        if edge.to == start && !path.is_empty() {
+            let mut result = path.clone();
+            result.push(edge.clone());
+            return Some(result);
+        }
+        if visited.insert(edge.to.clone()) {
+            path.push(edge.clone());
+            if let Some(found) = cycle_from(start, &edge.to, graph, visited, path) {
+                return Some(found);
+            }
+            path.pop();
+            visited.remove(&edge.to);
+        }
+    }
+    None
+}
+
+fn function_rules(
+    f: &Function,
+    inv: &Inventory,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    let lines = f.end_line.saturating_sub(f.site.line) + 1;
+    if lines >= 60 {
+        emit(
+            out,
+            config,
+            context,
+            "long-function",
+            &f.site,
+            format!(
+                "Review this {lines}-line function: can a caller-facing step be named and extracted? Keep it together if the sequence is easier to verify as one unit."
+            ),
+            json!({"owner":f.name,"start_line":f.site.line,"end_line":f.end_line,"line_count":lines}),
+        );
+    }
+    let mut depth = Depth::default();
+    depth.visit_block(&f.body);
+    if depth.max >= 4 {
+        emit(
+            out,
+            config,
+            context,
+            "deep-nesting",
+            &f.site,
+            format!(
+                "{} reaches control-flow depth {}. Investigate whether a decision can be named or returned early; retain the shape if the nested conditions express one auditable invariant.",
+                f.name, depth.max
+            ),
+            json!({"owner":f.name,"depth":depth.max,"constructs":depth.best}),
+        );
+    }
+    if f.is_public && f.is_library && returns_string_result(&f.output) {
+        let mut conversions = ErrorStringSites::default();
+        conversions.visit_block(&f.body);
+        if let Some(span) = conversions.sites.first() {
+            let site = span_site(f, *span);
+            emit(
+                out,
+                config,
+                context,
+                "error-string-erasure",
+                &site,
+                format!(
+                    "{} converts a result error to text. Investigate whether callers need a structured cause or partial outcome; keep text at a presentation boundary.",
+                    f.name
+                ),
+                json!({"owner":f.name,"signature_result":f.output.to_token_stream().to_string(),"conversion_line":site.line}),
+            );
+        }
+    }
+    if f.is_public
+        && f.body.stmts.len() == 1
+        && !config.review.compatibility_facades.contains(&f.name)
+    {
+        let statement = &f.body.stmts[0];
+        let text = statement.to_token_stream().to_string();
+        let called = forwarded_callee(f, statement, inv);
+        if let Some(callee) = called {
+            emit(
+                out,
+                config,
+                context,
+                "pass-through-wrapper",
+                &f.site,
+                format!(
+                    "{} only forwards a call. Investigate whether callers would be clearer using the target directly; retain this wrapper if it owns a stable compatibility boundary.",
+                    f.name
+                ),
+                json!({"owner":f.name,"callee":callee,"call_line":statement.span().start().line,"body":text}),
+            );
+        }
+    }
+    for policy in &config.hot_path_policies {
+        if policy.functions.contains(&f.name) {
+            for collection in &policy.collections {
+                if f.params.contains(collection) {
+                    let mut scans = CollectionScans {
+                        collection,
+                        sites: Vec::new(),
+                    };
+                    scans.visit_block(&f.body);
+                    let Some(span) = scans.sites.first() else {
+                        continue;
+                    };
+                    let site = span_site(f, *span);
+                    emit(
+                        out,
+                        config,
+                        context,
+                        "hot-path-collection-scan",
+                        &site,
+                        format!(
+                            "{} scans {} on a named hot path. Measure decoded records and latency as history grows; retain the scan if its bound is fixed or required for verification.",
+                            f.name, collection
+                        ),
+                        json!({"policy":policy.name,"owner":f.name,"collection":collection,"scan_line":site.line}),
+                    );
+                }
+            }
+        }
+    }
+    for policy in &config.outcome_policies {
+        if !policy.functions.contains(&f.name) {
+            continue;
+        }
+        let mut branches = OutcomeBranches {
+            outcome_fields: &policy.outcome_fields,
+            receipt_fields: &policy.receipt_fields,
+            spans: Vec::new(),
+        };
+        branches.visit_block(&f.body);
+        for span in branches.spans {
+            let site = span_site(f, span);
+            emit(
+                out,
+                config,
+                context,
+                "committed-outcome-erasure",
+                &site,
+                format!(
+                    "{} turns a configured post-commit outcome failure into an error without a structured receipt. Can its caller recover the receipt without parsing text? Return a receipt-bearing result if the operation committed; retain an ordinary error for a pre-commit failure.",
+                    f.name
+                ),
+                json!({"policy":policy.name,"owner":f.name,"outcome_fields":policy.outcome_fields,"receipt_fields":policy.receipt_fields,"branch_line":site.line,"policy_assumption":"outcome is post-commit"}),
+            );
+        }
+    }
+}
+
+struct OutcomeBranches<'a> {
+    outcome_fields: &'a [String],
+    receipt_fields: &'a [String],
+    spans: Vec<proc_macro2::Span>,
+}
+
+impl<'ast> Visit<'ast> for OutcomeBranches<'_> {
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if let syn::Expr::Let(condition) = &*node.cond
+            && let syn::Pat::TupleStruct(pattern) = &*condition.pat
+            && pattern.path.is_ident("Err")
+            && let syn::Expr::Field(field) = &*condition.expr
+            && let syn::Member::Named(name) = &field.member
+            && self.outcome_fields.iter().any(|item| name == item)
+        {
+            let mut returns = ErrorReturns {
+                receipt_fields: self.receipt_fields,
+                has_error: false,
+                has_receipt_struct: false,
+            };
+            returns.visit_block(&node.then_branch);
+            if returns.has_error && !returns.has_receipt_struct {
+                self.spans.push(node.span());
+            }
+        }
+        syn::visit::visit_expr_if(self, node);
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+struct ErrorReturns<'a> {
+    receipt_fields: &'a [String],
+    has_error: bool,
+    has_receipt_struct: bool,
+}
+impl<'ast> Visit<'ast> for ErrorReturns<'_> {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*node.func
+            && path.path.is_ident("Err")
+        {
+            self.has_error = true;
+            let mut receipt = ReceiptStruct {
+                fields: self.receipt_fields,
+                found: false,
+            };
+            for argument in &node.args {
+                receipt.visit_expr(argument);
+            }
+            self.has_receipt_struct |= receipt.found;
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+}
+
+struct ReceiptStruct<'a> {
+    fields: &'a [String],
+    found: bool,
+}
+impl<'ast> Visit<'ast> for ReceiptStruct<'_> {
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        if node.fields.iter().any(|field| {
+            matches!(&field.member, syn::Member::Named(name) if self.fields.iter().any(|item| name == item))
+        }) {
+            self.found = true;
+        }
+        syn::visit::visit_expr_struct(self, node);
+    }
+}
+
+#[derive(Default)]
+struct Calls {
+    paths: Vec<(String, proc_macro2::Span)>,
+    methods: Vec<(String, proc_macro2::Span)>,
+}
+impl<'ast> Visit<'ast> for Calls {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*node.func {
+            self.paths.push((
+                path.path.to_token_stream().to_string().replace(' ', ""),
+                node.span(),
+            ));
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if let syn::Expr::Path(receiver) = &*node.receiver
+            && receiver.path.is_ident("self")
+        {
+            self.methods.push((node.method.to_string(), node.span()));
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+fn history_paths(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let imports = ImportScopes::new(inv);
+    let mut occurrences = BTreeMap::new();
+    for function in inv.functions.iter().filter(|f| f.selected) {
+        *occurrences.entry(function.name.as_str()).or_insert(0usize) += 1;
+    }
+    let functions: BTreeMap<&str, &Function> = inv
+        .functions
+        .iter()
+        .filter(|f| f.selected && occurrences.get(f.name.as_str()) == Some(&1))
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let mut graph: BTreeMap<&str, Vec<(String, Site)>> = BTreeMap::new();
+    for function in functions.values() {
+        let mut calls = Calls::default();
+        calls.visit_block(&function.body);
+        let module = inv
+            .modules
+            .iter()
+            .filter(|candidate| prefix(&candidate.name, &function.name, "::"))
+            .max_by_key(|candidate| candidate.name.len())
+            .map_or("", |candidate| candidate.name.as_str());
+        let owner = function
+            .name
+            .rsplit_once("::")
+            .map_or("", |(owner, _)| owner);
+        let mut edges = Vec::new();
+        for (raw, span) in calls.paths {
+            if let Some(destination) = resolved_call(module, &raw, &functions, &imports) {
+                edges.push((destination, span_site(function, span)));
+            }
+        }
+        for (method, span) in calls.methods {
+            let destination = format!("{owner}::{method}");
+            if functions.contains_key(destination.as_str()) {
+                edges.push((destination, span_site(function, span)));
+            }
+        }
+        edges.sort_by(|a, b| (&a.0, &a.1.path, a.1.line).cmp(&(&b.0, &b.1.path, b.1.line)));
+        graph.insert(&function.name, edges);
+    }
+    for policy in &config.history_path_policies {
+        for request in &policy.requests {
+            if !functions.contains_key(request.as_str()) {
+                continue;
+            }
+            let mut queue =
+                VecDeque::from([(request.clone(), vec![request.clone()], Vec::<Site>::new())]);
+            let mut seen = BTreeSet::new();
+            while let Some((current, path, sites)) = queue.pop_front() {
+                if !seen.insert(current.clone()) {
+                    continue;
+                }
+                if path.len() > 1 && policy.scanners.contains(&current) {
+                    let site = sites
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| functions[request.as_str()].site.clone());
+                    emit(
+                        out,
+                        config,
+                        context,
+                        "request-history-scan-path",
+                        &site,
+                        format!(
+                            "{} reaches configured full-history scanner {}. Measure decoded records as history grows; retain this path for bounded verification or startup replay when required.",
+                            request, current
+                        ),
+                        json!({"policy":policy.name,"owner":request,"scanner":current,"call_path":path,"call_sites":sites.iter().map(|s| json!({"path":s.path,"line":s.line,"column":s.column})).collect::<Vec<_>>(),"policy_assumption":"scanner reads full history"}),
+                    );
+                    break;
+                }
+                for (next, site) in graph.get(current.as_str()).into_iter().flatten() {
+                    if !seen.contains(next) {
+                        let mut next_path = path.clone();
+                        next_path.push(next.clone());
+                        let mut next_sites = sites.clone();
+                        next_sites.push(site.clone());
+                        queue.push_back((next.clone(), next_path, next_sites));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportScopes {
+    named: BTreeMap<(String, String), BTreeSet<String>>,
+    globs: BTreeMap<String, BTreeSet<String>>,
+    modules: BTreeSet<String>,
+}
+
+impl ImportScopes {
+    fn new(inv: &Inventory) -> Self {
+        let mut scopes = Self {
+            modules: inv
+                .modules
+                .iter()
+                .map(|module| module.name.clone())
+                .collect(),
+            ..Self::default()
+        };
+        for import in inv.imports.iter().filter(|item| item.module_level) {
+            if let Some(namespace) = import.raw.strip_suffix("::*") {
+                scopes
+                    .globs
+                    .entry(import.from.clone())
+                    .or_default()
+                    .insert(absolute_import(&import.from, namespace));
+            } else if let Some(alias) = &import.alias {
+                scopes
+                    .named
+                    .entry((import.from.clone(), alias.clone()))
+                    .or_default()
+                    .insert(absolute_import(&import.from, &import.raw));
+            }
+        }
+        scopes
+    }
+}
+
+fn absolute_import(from: &str, raw: &str) -> String {
+    let parts: Vec<&str> = from.split("::").collect();
+    if raw == "crate" {
+        parts[0].to_string()
+    } else if raw == "self" {
+        from.to_string()
+    } else if raw == "super" {
+        parts[..parts.len().saturating_sub(1)].join("::")
+    } else if let Some(rest) = raw.strip_prefix("crate::") {
+        format!("{}::{rest}", parts[0])
+    } else if let Some(rest) = raw.strip_prefix("self::") {
+        format!("{from}::{rest}")
+    } else {
+        let mut level = parts.len();
+        let mut rest = raw;
+        while let Some(next) = rest.strip_prefix("super::") {
+            level = level.saturating_sub(1);
+            rest = next;
+        }
+        format!("{}::{rest}", parts[..level].join("::"))
+    }
+}
+
+fn resolved_call(
+    module: &str,
+    raw: &str,
+    functions: &BTreeMap<&str, &Function>,
+    imports: &ImportScopes,
+) -> Option<String> {
+    let parts: Vec<&str> = module.split("::").collect();
+    let path = if let Some(rest) = raw.strip_prefix("crate::") {
+        format!("{}::{rest}", parts.first()?)
+    } else if raw.starts_with("self::") || raw.starts_with("super::") {
+        absolute_import(module, raw)
+    } else if raw.starts_with(&format!("{}::", parts.first()?)) {
+        raw.to_string()
+    } else {
+        format!("{module}::{raw}")
+    };
+    let mut seen = BTreeSet::new();
+    let mut matches = BTreeSet::new();
+    resolve_imported_path(&path, functions, imports, &mut seen, &mut matches);
+    (matches.len() == 1)
+        .then(|| matches.into_iter().next())
+        .flatten()
+}
+
+fn resolve_imported_path(
+    path: &str,
+    functions: &BTreeMap<&str, &Function>,
+    imports: &ImportScopes,
+    seen: &mut BTreeSet<String>,
+    matches: &mut BTreeSet<String>,
+) {
+    if seen.len() >= 256 || path.len() > 1024 {
+        return;
+    }
+    if !seen.insert(path.to_string()) {
+        return;
+    }
+    if functions.contains_key(path) {
+        matches.insert(path.to_string());
+    }
+    let mut prefix_path = path;
+    loop {
+        let suffix = &path[prefix_path.len()..];
+        let direct_child = suffix
+            .strip_prefix("::")
+            .and_then(|rest| rest.split("::").next())
+            .is_some_and(|child| imports.modules.contains(&format!("{prefix_path}::{child}")));
+        if !direct_child && let Some(globs) = imports.globs.get(prefix_path) {
+            for destination in globs {
+                resolve_imported_path(
+                    &format!("{destination}{suffix}"),
+                    functions,
+                    imports,
+                    seen,
+                    matches,
+                );
+            }
+        }
+        let Some((namespace, name)) = prefix_path.rsplit_once("::") else {
+            break;
+        };
+        if let Some(destinations) = imports
+            .named
+            .get(&(namespace.to_string(), name.to_string()))
+        {
+            for destination in destinations {
+                resolve_imported_path(
+                    &format!("{destination}{suffix}"),
+                    functions,
+                    imports,
+                    seen,
+                    matches,
+                );
+            }
+        }
+        prefix_path = namespace;
+    }
+}
+
+fn forwarded_callee(f: &Function, statement: &syn::Stmt, inv: &Inventory) -> Option<String> {
+    let syn::Stmt::Expr(expression, None) = statement else {
+        return None;
+    };
+    match expression {
+        syn::Expr::Call(call) => {
+            let arguments: Vec<String> = call
+                .args
+                .iter()
+                .map(|arg| arg.to_token_stream().to_string())
+                .collect();
+            (arguments == f.params)
+                .then(|| resolved_callee(f, call, inv))
+                .flatten()
+        }
+        syn::Expr::MethodCall(call) => {
+            if !matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"))
+                || f.params.first().is_none_or(|name| name != "self")
+            {
+                return None;
+            }
+            let arguments: Vec<String> = call
+                .args
+                .iter()
+                .map(|arg| arg.to_token_stream().to_string())
+                .collect();
+            if arguments != f.params[1..] {
+                return None;
+            }
+            let owner = f.name.rsplit_once("::")?.0;
+            let candidate = format!("{owner}::{}", call.method);
+            (candidate != f.name && inv.functions.iter().any(|other| other.name == candidate))
+                .then_some(candidate)
+        }
+        _ => None,
+    }
+}
+
+fn resolved_callee(f: &Function, call: &syn::ExprCall, inv: &Inventory) -> Option<String> {
+    let syn::Expr::Path(path) = &*call.func else {
+        return None;
+    };
+    let written = path
+        .path
+        .segments
+        .iter()
+        .map(|part| part.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    let owner = f.name.rsplit_once("::")?.0;
+    let candidate = if written.starts_with("crate::")
+        || written.starts_with("self::")
+        || written.starts_with("super::")
+    {
+        resolve_path(owner, &written)
+    } else if written.contains("::") {
+        written
+    } else {
+        format!("{owner}::{written}")
+    };
+    (candidate != f.name && inv.functions.iter().any(|other| other.name == candidate))
+        .then_some(candidate)
+}
+
+fn span_site(function: &Function, span: proc_macro2::Span) -> Site {
+    Site {
+        path: function.site.path.clone(),
+        line: span.start().line,
+        column: span.start().column + 1,
+    }
+}
+
+fn returns_string_result(output: &syn::ReturnType) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let syn::Type::Path(path) = &**ty else {
+        return false;
+    };
+    let Some(result) = path.path.segments.last() else {
+        return false;
+    };
+    if result.ident != "Result" {
+        return false;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &result.arguments else {
+        return false;
+    };
+    let mut types = args.args.iter().filter_map(|arg| match arg {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    let _ = types.next();
+    matches!(types.next(), Some(syn::Type::Path(p)) if p.path.segments.last().is_some_and(|s| s.ident == "String"))
+}
+
+#[derive(Default)]
+struct ErrorStringSites {
+    sites: Vec<proc_macro2::Span>,
+}
+impl<'ast> Visit<'ast> for ErrorStringSites {
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if matches!(&*node.func, syn::Expr::Path(p) if p.path.is_ident("Err"))
+            && node.args.first().is_some_and(is_string_conversion)
+        {
+            self.sites.push(node.span());
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+    fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
+        if let syn::Expr::MethodCall(call) = &*node.expr
+            && call.method == "map_err"
+            && call.args.first().is_some_and(|arg| match arg {
+                syn::Expr::Closure(closure) => is_to_string(&closure.body),
+                _ => false,
+            })
+        {
+            self.sites.push(call.span());
+        }
+        syn::visit::visit_expr_try(self, node);
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+fn is_to_string(expr: &syn::Expr) -> bool {
+    matches!(expr, syn::Expr::MethodCall(call) if call.method == "to_string" && call.args.is_empty())
+}
+
+fn is_string_conversion(expr: &syn::Expr) -> bool {
+    is_to_string(expr) || matches!(expr, syn::Expr::Macro(m) if m.mac.path.is_ident("format"))
+}
+
+struct CollectionScans<'a> {
+    collection: &'a str,
+    sites: Vec<proc_macro2::Span>,
+}
+impl<'ast> Visit<'ast> for CollectionScans<'_> {
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        if matches!(&*node.expr, syn::Expr::Path(p) if p.path.is_ident(self.collection)) {
+            self.sites.push(node.span());
+        }
+        syn::visit::visit_expr_for_loop(self, node);
+    }
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if (node.method == "iter" || node.method == "into_iter")
+            && matches!(&*node.receiver, syn::Expr::Path(p) if p.path.is_ident(self.collection))
+        {
+            self.sites.push(node.span());
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+#[derive(Default)]
+struct Depth {
+    current: Vec<&'static str>,
+    max: usize,
+    best: Vec<&'static str>,
+}
+impl Depth {
+    fn enter(&mut self, name: &'static str, block: &syn::Block) {
+        self.current.push(name);
+        if self.current.len() > self.max {
+            self.max = self.current.len();
+            self.best = self.current.clone();
+        }
+        syn::visit::visit_block(self, block);
+        self.current.pop();
+    }
+}
+impl<'ast> Visit<'ast> for Depth {
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.enter("if", &node.then_branch);
+        if let Some((_, other)) = &node.else_branch {
+            self.visit_expr(other);
+        }
+    }
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        self.enter("for", &node.body);
+    }
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.enter("while", &node.body);
+    }
+    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        self.enter("loop", &node.body);
+    }
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        self.current.push("match");
+        if self.current.len() > self.max {
+            self.max = self.current.len();
+            self.best = self.current.clone();
+        }
+        for arm in &node.arms {
+            self.visit_expr(&arm.body);
+        }
+        self.current.pop();
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+fn lifecycle(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    for fact in inv.structs.iter().filter(|fact| fact.selected) {
+        let Some(field) = &fact.status_field else {
+            continue;
+        };
+        if fact.option_fields.len() < 2 {
+            continue;
+        }
+        let mut comparisons = LifecycleComparisons {
+            field,
+            literals: BTreeMap::new(),
+        };
+        for f in &inv.functions {
+            if !f.name.starts_with(&fact.module) {
+                continue;
+            }
+            comparisons.visit_block(&f.body);
+        }
+        if comparisons.literals.len() >= 2 {
+            emit(
+                out,
+                config,
+                context,
+                "stringly-lifecycle",
+                &fact.site,
+                format!(
+                    "{} stores lifecycle state as text with optional fields. Investigate an enum carrying only valid data; retain this shape as a boundary DTO if decoding creates a validated type.",
+                    fact.name
+                ),
+                json!({"owner":fact.name,"status_field":field,"option_fields":fact.option_fields,"literals":comparisons.literals}),
+            );
+        }
+    }
+}
+
+struct LifecycleComparisons<'a> {
+    field: &'a str,
+    literals: BTreeMap<String, usize>,
+}
+impl<'ast> Visit<'ast> for LifecycleComparisons<'_> {
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if matches!(node.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_))
+            && let Some((value, line)) = lifecycle_pair(&node.left, &node.right, self.field)
+                .or_else(|| lifecycle_pair(&node.right, &node.left, self.field))
+        {
+            self.literals.insert(value, line);
+        }
+        syn::visit::visit_expr_binary(self, node);
+    }
+}
+
+fn lifecycle_pair(
+    field_expr: &syn::Expr,
+    literal_expr: &syn::Expr,
+    expected: &str,
+) -> Option<(String, usize)> {
+    let syn::Expr::Field(field) = field_expr else {
+        return None;
+    };
+    let syn::Member::Named(name) = &field.member else {
+        return None;
+    };
+    if name != expected {
+        return None;
+    }
+    let syn::Expr::Lit(literal) = literal_expr else {
+        return None;
+    };
+    let syn::Lit::Str(value) = &literal.lit else {
+        return None;
+    };
+    Some((value.value(), literal.span().start().line))
+}
+
+fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
+    let candidates: Vec<(&Function, Vec<String>)> = inv
+        .functions
+        .iter()
+        .filter(|f| f.selected && !f.is_test && own_statements(f).len() >= 8)
+        .map(|f| (f, normalized(f)))
+        .filter(|(_, t)| t.len() >= 30)
+        .collect();
+    let mut index: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (position, (_, tokens)) in candidates.iter().enumerate() {
+        for window in tokens.windows(5) {
+            index
+                .entry(window.join("\u{1f}"))
+                .or_default()
+                .insert(position);
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for posting in index.values() {
+        for left in posting {
+            for right in posting.range((left + 1)..) {
+                pairs.insert((*left, *right));
+            }
+        }
+    }
+    let mut matches = Vec::new();
+    for (left, right) in pairs {
+        let (a_function, a) = &candidates[left];
+        let (b_function, b) = &candidates[right];
+        if config
+            .review
+            .independent_similarity_pairs
+            .iter()
+            .any(|pair| {
+                (pair[0] == a_function.name && pair[1] == b_function.name)
+                    || (pair[1] == a_function.name && pair[0] == b_function.name)
+            })
+        {
+            continue;
+        }
+        let ratio = a.len().min(b.len()) as f64 / a.len().max(b.len()) as f64;
+        if ratio < 0.75 {
+            continue;
+        }
+        let score = dice(a, b);
+        if score >= 0.85 {
+            matches.push((score, *a_function, *b_function));
+        }
+    }
+    matches.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| (&a.1.name, &a.2.name).cmp(&(&b.1.name, &b.2.name)))
+    });
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (score, left, right) in matches {
+        let left_key = format!("{}:{}:{}", left.site.path, left.site.line, left.name);
+        let right_key = format!("{}:{}:{}", right.site.path, right.site.line, right.name);
+        if counts.get(&left_key).copied().unwrap_or(0) >= 3
+            || counts.get(&right_key).copied().unwrap_or(0) >= 3
+        {
+            continue;
+        }
+        *counts.entry(left_key).or_default() += 1;
+        *counts.entry(right_key).or_default() += 1;
+        let site = if (&left.site.path, left.site.line) > (&right.site.path, right.site.line) {
+            &left.site
+        } else {
+            &right.site
+        };
+        emit(
+            out,
+            config,
+            context,
+            "function-similarity",
+            site,
+            format!(
+                "{} and {} have similar bodies ({score:.2}). Compare their contracts and callers before sharing a business rule; keep them separate for distinct boundaries or independent verification.",
+                left.name, right.name
+            ),
+            json!({"left":{"name":left.name,"path":left.site.path,"start_line":left.site.line,"end_line":left.end_line},"right":{"name":right.name,"path":right.site.path,"start_line":right.site.line,"end_line":right.end_line},"score":score,"matching_statements":matching_statements(left,right),"differing_literals":differing_literals(left,right),"differing_calls":differing_calls(left,right)}),
+        );
+    }
+}
+
+fn normalized(f: &Function) -> Vec<String> {
+    let bindings = normalized_bindings(f);
+    let mut out = vec!["openBrace".to_string()];
+    for statement in own_statements(f) {
+        token_sequence(statement.to_token_stream(), &bindings, &mut out);
+    }
+    out.push("close".to_string());
+    out
+}
+
+fn own_statements(f: &Function) -> Vec<&syn::Stmt> {
+    f.body
+        .stmts
+        .iter()
+        .filter(|statement| {
+            if matches!(statement, syn::Stmt::Item(syn::Item::Fn(_))) {
+                return false;
+            }
+            let mut closures = ClosurePresence(false);
+            closures.visit_stmt(statement);
+            !closures.0
+        })
+        .collect()
+}
+
+struct ClosurePresence(bool);
+impl<'ast> Visit<'ast> for ClosurePresence {
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
+        self.0 = true;
+    }
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+}
+
+fn normalized_bindings(f: &Function) -> BTreeMap<String, String> {
+    let mut bindings: BTreeMap<String, String> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.clone(), format!("param{i}")))
+        .collect();
+    let mut locals = LocalBindings::default();
+    locals.visit_block(&f.body);
+    for (position, name) in locals.names.iter().enumerate() {
+        bindings
+            .entry(name.clone())
+            .or_insert_with(|| format!("local{position}"));
+    }
+    bindings
+}
+
+#[derive(Default)]
+struct LocalBindings {
+    names: Vec<String>,
+}
+impl<'ast> Visit<'ast> for LocalBindings {
+    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+        self.names.push(node.ident.to_string());
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+}
+
+fn matching_statements(left: &Function, right: &Function) -> Vec<Value> {
+    let left_bindings = normalized_bindings(left);
+    let right_bindings = normalized_bindings(right);
+    let mut ranges: Vec<(usize, Value)> = Vec::new();
+    for a in own_statements(left) {
+        let mut a_tokens = Vec::new();
+        token_sequence(a.to_token_stream(), &left_bindings, &mut a_tokens);
+        for b in own_statements(right) {
+            let mut b_tokens = Vec::new();
+            token_sequence(b.to_token_stream(), &right_bindings, &mut b_tokens);
+            if a_tokens == b_tokens {
+                ranges.push((a_tokens.len(), json!({"left_start_line":a.span().start().line,"left_end_line":a.span().end().line,"right_start_line":b.span().start().line,"right_end_line":b.span().end().line})));
+                break;
+            }
+        }
+    }
+    ranges.sort_by(|a, b| b.0.cmp(&a.0));
+    ranges.into_iter().take(2).map(|(_, range)| range).collect()
+}
+
+fn differing_literals(left: &Function, right: &Function) -> Vec<String> {
+    let mut a = BTreeSet::new();
+    let mut b = BTreeSet::new();
+    for statement in own_statements(left) {
+        for token in statement.to_token_stream() {
+            collect_literals(token, &mut a);
+        }
+    }
+    for statement in own_statements(right) {
+        for token in statement.to_token_stream() {
+            collect_literals(token, &mut b);
+        }
+    }
+    a.symmetric_difference(&b).cloned().collect()
+}
+
+fn differing_calls(left: &Function, right: &Function) -> Vec<String> {
+    let mut a = CallPaths::default();
+    let mut b = CallPaths::default();
+    for statement in own_statements(left) {
+        a.visit_stmt(statement);
+    }
+    for statement in own_statements(right) {
+        b.visit_stmt(statement);
+    }
+    a.paths.symmetric_difference(&b.paths).cloned().collect()
+}
+
+#[derive(Default)]
+struct CallPaths {
+    paths: BTreeSet<String>,
+}
+impl<'ast> Visit<'ast> for CallPaths {
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        self.paths.insert(node.func.to_token_stream().to_string());
+        syn::visit::visit_expr_call(self, node);
+    }
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.paths.insert(format!(".{}", node.method));
+        syn::visit::visit_expr_method_call(self, node);
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+fn collect_literals(token: TokenTree, out: &mut BTreeSet<String>) {
+    match token {
+        TokenTree::Literal(lit) => {
+            out.insert(lit.to_string());
+        }
+        TokenTree::Group(group) => {
+            for nested in group.stream() {
+                collect_literals(nested, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn token_sequence(stream: TokenStream, bindings: &BTreeMap<String, String>, out: &mut Vec<String>) {
+    for token in stream {
+        match token {
+            TokenTree::Ident(i) => out.push(
+                bindings
+                    .get(&i.to_string())
+                    .cloned()
+                    .unwrap_or_else(|| i.to_string()),
+            ),
+            TokenTree::Group(g) => {
+                out.push(format!("open{:?}", g.delimiter()));
+                token_sequence(g.stream(), bindings, out);
+                out.push("close".into());
+            }
+            _ => out.push(token.to_string()),
+        }
+    }
+}
+
+fn dice(a: &[String], b: &[String]) -> f64 {
+    let mut first: BTreeMap<String, usize> = BTreeMap::new();
+    let mut second: BTreeMap<String, usize> = BTreeMap::new();
+    for window in a.windows(5) {
+        *first.entry(window.join("\u{1f}")).or_default() += 1;
+    }
+    for window in b.windows(5) {
+        *second.entry(window.join("\u{1f}")).or_default() += 1;
+    }
+    let overlap: usize = first
+        .iter()
+        .map(|(key, count)| count.min(second.get(key).unwrap_or(&0)))
+        .sum();
+    2.0 * overlap as f64 / (a.len() + b.len() - 8) as f64
+}
