@@ -14,15 +14,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const RULE: &str = "sans-io-boundary";
 
 pub(crate) fn evaluate_sans_io(
+    program: &mut Program<'_>,
     inv: &Inventory,
     config: &Config,
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
-    if config.sans_io_policies.is_empty() {
-        return;
-    }
-    let mut program = Program::new(inv);
     for policy in &config.sans_io_policies {
         let mut check = Check {
             policy,
@@ -32,11 +29,11 @@ pub(crate) fn evaluate_sans_io(
             named: BTreeMap::new(),
             out,
         };
-        check.items(&program, inv);
+        check.items(program, inv);
         for index in 0..inv.functions.len() {
-            check.function(&mut program, index);
+            check.function(program, index);
         }
-        check.unused_imports(&program, inv);
+        check.unused_imports(program, inv);
         check.named_uses();
     }
 }

@@ -1,6 +1,6 @@
 use crate::model::{
-    AllowAttrFact, AmbientStaticFact, Comment, ExclusiveFeatureGuard, FeatureCfgFact, PubField,
-    PublicItemFact, Site, TestHazardFact, UnsafeFact, ValidatorFact,
+    AllowAttrFact, AmbientStaticFact, Comment, CrateAllowFact, ExclusiveFeatureGuard,
+    FeatureCfgFact, PubField, PublicItemFact, Site, TestHazardFact, UnsafeFact, ValidatorFact,
 };
 use proc_macro2::Span;
 use quote::ToTokens;
@@ -732,6 +732,34 @@ pub(crate) fn collect_allow_attrs(
             });
         }
     }
+}
+
+/// Lints that `#![allow(..)]` switches off for a whole crate without a reason.
+pub(crate) fn crate_allows(
+    package: &str,
+    site: impl Fn(&syn::Attribute) -> Site,
+    attrs: &[syn::Attribute],
+) -> Vec<CrateAllowFact> {
+    let allows = attrs.iter().filter(|attr| attr.path().is_ident("allow"));
+    allows
+        .filter_map(|attr| {
+            let mut lints = Vec::new();
+            let mut has_reason = false;
+            let parsed = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("reason") {
+                    has_reason = true;
+                    return meta.value()?.parse::<syn::LitStr>().map(|_| ());
+                }
+                lints.push(plain_path(&meta.path));
+                Ok(())
+            });
+            (parsed.is_ok() && !has_reason).then(|| CrateAllowFact {
+                package: package.to_string(),
+                lints,
+                site: site(attr),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn collect_feature_cfgs(

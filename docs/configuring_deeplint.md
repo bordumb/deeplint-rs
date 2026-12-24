@@ -91,6 +91,36 @@ allow_async = true
 - If injecting a trait is your intended design, put the trait under `allowed`.
 - If the core can be a crate of its own, `#![no_std]` gives a stronger guarantee for direct use of `std`.
 
+### Only this part of the code may do that
+Name an operation, who may use it, and why. deeplint-rs reports every other use, however it is spelled:
+
+```toml
+[[restricted_uses]]
+name = "file access"
+uses = ["std::fs"]
+only_in = ["my_app::storage"]
+reason = "Files go through the storage layer"
+exceptions = [{ in = "my_app::hooks", reason = "git needs a real file on disk" }]
+
+[[restricted_uses]]
+name = "command line uses the SDK"
+uses = ["my_core", "my_storage"]
+modules = ["my_cli"]          # look only here
+reason = "Go through my_sdk"
+```
+
+- `uses` takes a crate, module, type, function or trait method. Write `.sign_with_rng` for a method with that name on any type.
+- Set `only_in` (who may), `modules` (where to look), or both.
+- Tests, and the module that defines an operation, may always use it.
+- Another module can re-export a restricted item on purpose. If that module is one of the owners, or outside `modules`, using the item through it is allowed.
+
+### Checks that were switched off
+`disabled-guardrail` needs no setup. It reports three ways a crate loses a check the workspace relies on:
+
+- `#![allow(...)]` at the top of a crate for a lint you deny, or for Clippy's lists of banned items. Allow it on one function instead, or add `reason = "..."` (Rust 1.81 or later).
+- A crate without `[lints] workspace = true`, so the workspace lints never apply to it. To leave a lint out on purpose, name it at the level you want under the crate's own `[lints]`.
+- A crate's own `clippy.toml` that lacks bans from the root file. Clippy reads only the closest file. To drop a ban on purpose, name it in a comment and say why.
+
 ### Async services and HTTP/RPC frameworks (e.g., `axum`, `reqwest`)
 Use `[[call_path_policies]]` to catch synchronous helpers called from async handlers (beyond direct stdlib calls already caught by `blocking-in-async`), and `[[type_boundary_policies]]` to keep transport types out of domain APIs:
 

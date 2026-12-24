@@ -1,3 +1,4 @@
+use crate::call_resolution::Program;
 use crate::config::Config;
 use crate::model::{Context, Finding, Function, Import, StructureSnapshot};
 use crate::rules_common::{
@@ -6,6 +7,8 @@ use crate::rules_common::{
     resolved_call, span_site, token_sequence, unique_functions,
 };
 use crate::rules_extended;
+use crate::rules_guardrails::evaluate_guardrails;
+use crate::rules_restricted::evaluate_restricted_uses;
 use crate::rules_sans_io::evaluate_sans_io;
 use crate::source::Inventory;
 use proc_macro2::TokenTree;
@@ -33,7 +36,12 @@ pub fn evaluate_with_structure(
     }
     lifecycle(inv, config, context, &mut findings);
     history_and_call_paths(inv, config, context, &mut findings);
-    evaluate_sans_io(inv, config, context, &mut findings);
+    if !config.sans_io_policies.is_empty() || !config.restricted_use_policies.is_empty() {
+        let mut program = Program::new(inv);
+        evaluate_sans_io(&mut program, inv, config, context, &mut findings);
+        evaluate_restricted_uses(&mut program, inv, config, context, &mut findings);
+    }
+    evaluate_guardrails(inv, config, context, &mut findings);
     similarity(inv, config, context, &mut findings);
     rules_extended::evaluate_extended(inv, &edges, config, context, &mut findings);
     let structure = rules_extended::build_structure_snapshot(inv, &edges);

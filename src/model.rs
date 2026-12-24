@@ -147,6 +147,30 @@ pub enum UseKind {
     Async,
 }
 
+/// What protects one package, and what it has lost.
+#[derive(Clone, Debug)]
+pub struct GuardrailFact {
+    pub package: String,
+    /// Lints that are denied, or have a configured list of banned items.
+    pub guarded: BTreeSet<String>,
+    pub losses: Vec<GuardrailLoss>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuardrailLoss {
+    pub shape: &'static str,
+    pub lost: Vec<String>,
+    pub site: Site,
+}
+
+/// `#![allow(..)]` without a reason at the root of a library or binary.
+#[derive(Clone, Debug)]
+pub struct CrateAllowFact {
+    pub package: String,
+    pub lints: Vec<String>,
+    pub site: Site,
+}
+
 /// What a method is called on, as far as syntax tells.
 #[derive(Clone, Debug)]
 pub enum Receiver {

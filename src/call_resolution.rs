@@ -26,6 +26,8 @@ pub(crate) struct ResolvedUse {
     callees: Vec<Callee>,
 }
 
+pub(crate) type Doors = BTreeMap<String, BTreeSet<String>>;
+
 /// A function a call may run, and the trait method that led to it, if any.
 type Callee = (usize, Option<String>);
 
@@ -489,6 +491,30 @@ impl<'a> Program<'a> {
         search.found
     }
 
+    /// What an absolute path stands for once re-exports are followed.
+    pub(crate) fn canonical(&self, path: &str) -> BTreeSet<String> {
+        let mut search = Search::default();
+        self.follow(path, &mut search);
+        search.found
+    }
+
+    /// Modules whose re-exports lead from a written path to each path it may
+    /// stand for.
+    pub(crate) fn doors(&self, module: &str, target: &str, raw: &str) -> Doors {
+        let mut search = Search::default();
+        self.resolve(module, target, raw, &mut search);
+        search.doors
+    }
+
+    /// The workspace functions and trait methods a use may run.
+    pub(crate) fn callee_names(&self, used: &ResolvedUse) -> Vec<String> {
+        let names = used.callees.iter().flat_map(|(callee, through)| {
+            let name = without_generics(&self.functions[*callee].name);
+            [Some(name), through.clone()]
+        });
+        names.flatten().collect()
+    }
+
     pub(crate) fn imported(&self, import: &Import) -> BTreeSet<String> {
         let mut search = Search::default();
         self.resolve_import(import, "", &mut search);
@@ -545,7 +571,7 @@ impl<'a> Program<'a> {
                 if is_known {
                     self.follow(&format!("{base}::{raw}"), search);
                 } else if io::item_kind(&format!("{base}::{head}")).is_some() {
-                    search.found.insert(format!("{base}::{raw}"));
+                    search.finish(&format!("{base}::{raw}"));
                 }
             }
         }
@@ -581,8 +607,7 @@ impl<'a> Program<'a> {
             return;
         }
         if self.by_name.contains_key(path) {
-            search.found.insert(path.to_string());
-            return;
+            return search.finish(path);
         }
         for (at, _) in path.match_indices("::") {
             let (namespace, rest) = (&path[..at], &path[at + 2..]);
@@ -590,19 +615,21 @@ impl<'a> Program<'a> {
             let Some(imports) = self.imports.get(namespace) else {
                 continue;
             };
+            search.trail.push(namespace.to_string());
             let mut is_reexport = false;
             for import in imports.iter().filter(|i| i.alias.as_deref() == Some(name)) {
                 is_reexport = true;
                 self.resolve_import(import, tail, search);
             }
+            if !is_reexport && !self.symbols.contains(&path[..at + 2 + name.len()]) {
+                self.through_globs(namespace, rest, search);
+            }
+            search.trail.pop();
             if is_reexport {
                 return;
             }
-            if !self.symbols.contains(&path[..at + 2 + name.len()]) {
-                self.through_globs(namespace, rest, search);
-            }
         }
-        search.found.insert(path.to_string());
+        search.finish(path);
     }
 }
 
@@ -611,11 +638,20 @@ impl<'a> Program<'a> {
 #[derive(Default)]
 struct Search {
     found: BTreeSet<String>,
+    doors: Doors,
+    /// Modules whose re-exports are being followed right now.
+    trail: Vec<String>,
     seen: BTreeSet<(String, String)>,
 }
 
 impl Search {
     const MAX_STEPS: usize = 256;
+
+    fn finish(&mut self, path: &str) {
+        let doors = self.doors.entry(path.to_string()).or_default();
+        doors.extend(self.trail.iter().cloned());
+        self.found.insert(path.to_string());
+    }
 
     fn enter(&mut self, module: &str, path: &str) -> bool {
         self.seen.len() < Self::MAX_STEPS

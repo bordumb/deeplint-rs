@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use config::{Config, RULES};
+use config::{Config, RULES, RestrictedUsePolicy};
+use deeplint_rs::source_guardrails::read_guardrails;
 use deeplint_rs::{compare, config, model, rules, similar, source};
 use model::{Context, Diagnostic, StructureSnapshot};
 use serde::Serialize;
@@ -236,7 +237,7 @@ fn scan_selected_workspace(
         .iter()
         .map(|path| absolute_selection(cwd, path))
         .collect();
-    Ok(source::scan(
+    let mut inventory = source::scan(
         &root,
         &metadata,
         &selections,
@@ -244,7 +245,9 @@ fn scan_selected_workspace(
         jobs.max(1),
         &context.target,
         &config.review().allowed_macros,
-    ))
+    );
+    inventory.guardrails = read_guardrails(&root, &inventory.packages);
+    Ok(inventory)
 }
 
 fn discover_workspace(cwd: &Path, paths: &[PathBuf]) -> Result<(PathBuf, PathBuf), Diagnostic> {
@@ -385,6 +388,9 @@ fn validate_policy_symbols(
             ));
         }
     }
+    for policy in config.restricted_use_policies() {
+        validate_restricted_use(policy, inventory, diagnostics);
+    }
     for name in &config.review().compatibility_facades {
         validate_unique_symbol(name, "compatibility facade", inventory, diagnostics);
     }
@@ -422,6 +428,55 @@ fn validate_policy_symbols(
         );
     for name in names {
         validate_unique_symbol(name, "configured function", inventory, diagnostics);
+    }
+}
+
+/// A misspelled name would restrict nothing and look like a pass.
+fn validate_restricted_use(
+    policy: &RestrictedUsePolicy,
+    inventory: &source::Inventory,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut report = |code, message| {
+        let config = Some("deeplint.toml".into());
+        diagnostics.push(Diagnostic::new(code, message, config));
+    };
+    let modules = || inventory.modules.iter().map(|module| module.name.as_str());
+    for module in policy.modules.iter().chain(&policy.only_in) {
+        let symbols = &mut inventory.symbols.iter();
+        if !modules().any(|known| known == module) && !symbols.any(|(_, path)| path == module) {
+            report(
+                "unknown-module",
+                format!(
+                    "module {module} of restricted use {:?} was not found",
+                    policy.name
+                ),
+            );
+        }
+    }
+    for entry in &policy.uses {
+        let Some((head, _)) = entry.split_once("::") else {
+            continue;
+        };
+        let last = entry.rsplit("::").next().unwrap_or(entry);
+        let is_last = |path: &str| path.rsplit("::").next() == Some(last);
+        let is_known = modules().any(is_last)
+            || inventory.symbols.iter().any(|(_, path)| is_last(path))
+            || inventory.functions.iter().any(|f| is_last(&f.name))
+            || inventory
+                .imports
+                .iter()
+                .any(|i| i.alias.as_deref() == Some(last))
+            || inventory
+                .traits
+                .iter()
+                .any(|t| t.required_methods.iter().any(|m| m == last));
+        if modules().any(|known| known == head) && !is_known {
+            report(
+                "unknown-restricted-use",
+                format!("{entry} of restricted use {:?} was not found", policy.name),
+            );
+        }
     }
 }
 

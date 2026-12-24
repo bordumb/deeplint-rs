@@ -241,6 +241,26 @@ pub const RULES: &[RuleSpec] = &[
         "Types are read from syntax, so some method calls, macros and unlisted external crates are not traced."
     ),
     rule!(
+        "restricted-use",
+        Severity::Error,
+        "operations named in restricted_uses",
+        "A shortcut around the module that owns an operation compiles and passes tests, so the design erodes unnoticed.",
+        "Code outside the storage module writes a file when only storage may use std::fs.",
+        "The owning modules, tests and written exceptions may use the operation.",
+        "Call the module that owns the operation, or record an exception with its reason.",
+        "Types are read from syntax; use a .method entry where the type of a receiver is not written nearby."
+    ),
+    rule!(
+        "disabled-guardrail",
+        Severity::Advisory,
+        "crate-wide lint allows, [lints] inheritance and nested Clippy configuration",
+        "A check that is switched off for a whole crate still looks active in the workspace configuration.",
+        "A crate root allows a lint the workspace denies, skips the workspace lints, or has a clippy.toml that drops root bans.",
+        "An allow with a reason, an allow on one item, and lints the workspace does not deny are fine.",
+        "Narrow the allow to the items that need it, give a reason, or restore the shared configuration.",
+        "Attribute reasons need Rust 1.81; command-line lint flags are not visible."
+    ),
+    rule!(
         "kitchen-sink-trait",
         Severity::Advisory,
         "Rust trait definitions",
@@ -421,6 +441,8 @@ pub struct Config {
     pub(crate) call_path_policies: Vec<CallPathPolicy>,
     #[serde(default)]
     pub(crate) sans_io_policies: Vec<SansIoPolicy>,
+    #[serde(default, rename = "restricted_uses")]
+    pub(crate) restricted_use_policies: Vec<RestrictedUsePolicy>,
     #[serde(default)]
     pub(crate) effect_result_policies: Vec<EffectResultPolicy>,
     #[serde(default)]
@@ -571,6 +593,32 @@ pub struct SansIoPolicy {
     pub allow_async: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestrictedUsePolicy {
+    pub name: String,
+    /// Paths, or `.method` for a method of any type.
+    pub uses: Vec<String>,
+    /// The modules that may use them.
+    #[serde(default)]
+    pub only_in: Vec<String>,
+    /// Where to look; the whole workspace when empty.
+    #[serde(default)]
+    pub modules: Vec<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub exceptions: Vec<UseException>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UseException {
+    /// A module, function or type.
+    #[serde(rename = "in")]
+    pub within: String,
+    pub reason: String,
+}
+
 fn sans_io_name() -> String {
     "sans-IO core".to_string()
 }
@@ -661,6 +709,10 @@ impl Config {
 
     pub fn sans_io_policies(&self) -> &[SansIoPolicy] {
         &self.sans_io_policies
+    }
+
+    pub fn restricted_use_policies(&self) -> &[RestrictedUsePolicy] {
+        &self.restricted_use_policies
     }
 
     pub fn effect_result_policies(&self) -> &[EffectResultPolicy] {
@@ -800,6 +852,32 @@ fn validate_sans_io_policies(policies: &[SansIoPolicy]) -> Result<(), Diagnostic
     }
 }
 
+fn validate_restricted_uses(
+    policies: &[RestrictedUsePolicy],
+    names: &mut BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    for policy in policies {
+        let scope = [policy.only_in.as_slice(), &policy.modules].concat();
+        validate_policy(&policy.name, &policy.uses, &scope, names)?;
+        let exceptions = policy.exceptions.iter();
+        let has_blank = exceptions
+            .flat_map(|exception| [&exception.within, &exception.reason])
+            .chain([&policy.reason])
+            .any(|text| text.trim().is_empty());
+        if has_blank {
+            return Err(Diagnostic::new(
+                "invalid-policy",
+                format!(
+                    "restricted use {:?} and each of its exceptions need a reason",
+                    policy.name
+                ),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_boundary_policies(
     config: &Config,
     names: &mut BTreeSet<String>,
@@ -826,6 +904,7 @@ fn validate_boundary_policies(
         )?;
     }
     validate_sans_io_policies(&config.sans_io_policies)?;
+    validate_restricted_uses(&config.restricted_use_policies, names)?;
     for policy in &config.type_boundary_policies {
         validate_policy(&policy.name, &policy.modules, &policy.forbidden, names)?;
     }

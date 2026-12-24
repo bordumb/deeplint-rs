@@ -1,7 +1,7 @@
 use crate::model::{
-    AllowAttrFact, AmbientStaticFact, Declaration, Diagnostic, EnumFact, ExclusiveFeatureGuard,
-    FeatureCfgFact, Function, Import, Module, PublicItemFact, Site, StructFact, TestHazardFact,
-    TraitFact, UnsafeFact, ValidatorFact, WeakTestFact,
+    AllowAttrFact, AmbientStaticFact, CrateAllowFact, Declaration, Diagnostic, EnumFact,
+    ExclusiveFeatureGuard, FeatureCfgFact, Function, GuardrailFact, Import, Module, PublicItemFact,
+    Site, StructFact, TestHazardFact, TraitFact, UnsafeFact, ValidatorFact, WeakTestFact,
 };
 use crate::source_facts as facts;
 use crate::source_test_helpers::TestHelperIndex;
@@ -29,6 +29,8 @@ pub struct Inventory {
     pub traits: Vec<TraitFact>,
     pub unsafe_sites: Vec<UnsafeFact>,
     pub allow_attrs: Vec<AllowAttrFact>,
+    pub crate_allows: Vec<CrateAllowFact>,
+    pub guardrails: Vec<GuardrailFact>,
     pub feature_cfgs: Vec<FeatureCfgFact>,
     pub exclusive_feature_guards: Vec<ExclusiveFeatureGuard>,
     pub ambient_statics: Vec<AmbientStaticFact>,
@@ -422,9 +424,12 @@ fn build_scan_target(
         package_name: package_name.to_string(),
         key: format!("{package_name}:{}:{target_name}", kinds.join("+")),
         name: target_name,
-        is_library: kinds
-            .iter()
-            .any(|kind| matches!(*kind, "lib" | "rlib" | "dylib" | "proc-macro")),
+        is_library: kinds.iter().any(|kind| {
+            matches!(
+                *kind,
+                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+            )
+        }),
         is_bin: kinds.contains(&"bin"),
         is_test: kinds.contains(&"test"),
         is_non_prod: kinds
@@ -438,7 +443,16 @@ fn build_scan_target(
 fn supported_target_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "lib" | "rlib" | "dylib" | "proc-macro" | "bin" | "test" | "example" | "bench"
+        "lib"
+            | "rlib"
+            | "dylib"
+            | "cdylib"
+            | "staticlib"
+            | "proc-macro"
+            | "bin"
+            | "test"
+            | "example"
+            | "bench"
     )
 }
 
@@ -516,6 +530,7 @@ impl Inventory {
         self.traits.append(&mut local.traits);
         self.unsafe_sites.append(&mut local.unsafe_sites);
         self.allow_attrs.append(&mut local.allow_attrs);
+        self.crate_allows.append(&mut local.crate_allows);
         self.feature_cfgs.append(&mut local.feature_cfgs);
         self.exclusive_feature_guards
             .append(&mut local.exclusive_feature_guards);
@@ -691,6 +706,11 @@ fn scan_file(
         stack.remove(path);
         return;
     };
+    if cfg.is_root && cfg.selected && !cfg.is_non_prod {
+        let site = |attr: &syn::Attribute| facts::site(cfg.root, path, attr.span());
+        inv.crate_allows
+            .extend(facts::crate_allows(cfg.package, site, &ast.attrs));
+    }
     let lines: Vec<&str> = content.lines().collect();
     let module_dir = module_directory(path, cfg.is_root);
     let scope = ScanScope {
