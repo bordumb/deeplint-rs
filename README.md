@@ -28,3 +28,9 @@ See [Spec 0002](docs/specs/0002_comparison_and_boundary_signals.md) for revision
 See [Spec 0003](docs/specs/0003_architecture_and_rust_signals.md) for allowlist layering policies, transitive crate dependency checks, module coupling hubs, boundary type leakage, ambient global state, invariant-bypassing `pub` fields, visibility/facade/wildcard hygiene, non-additive features, workspace dependency drift, opaque library errors, library panic surface, discarded effect results, `unsafe` containment, blocking-in-async and general call-path policies, kitchen-sink traits, test-isolation hazards, and structural deltas in `compare`.
 
 See [Spec 0004](docs/specs/0004_behavioral_and_test_quality_signals.md) for anti-slop signals: boolean flag state machines (`boolean-state-machine`), catch-all wildcard matches on workspace enums (`wildcard-internal-enum-match`), hollow/opaque-error/tautological tests (`weak-test-assertion`), and cross-module micro-helper clones (`micro-helper-duplication`).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
