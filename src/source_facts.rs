@@ -1,5 +1,5 @@
 use crate::model::{
-    AllowAttrFact, AmbientStaticFact, ExclusiveFeatureGuard, FeatureCfgFact, PubField,
+    AllowAttrFact, AmbientStaticFact, Comment, ExclusiveFeatureGuard, FeatureCfgFact, PubField,
     PublicItemFact, Site, TestHazardFact, UnsafeFact, ValidatorFact,
 };
 use proc_macro2::Span;
@@ -86,6 +86,117 @@ pub(crate) fn has_safety_comment(lines: &[&str], line: usize, allow_doc_header: 
 fn line_has_safety_marker(line: &str, allow_doc_header: bool) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("safety:") || (allow_doc_header && lower.contains("# safety"))
+}
+
+pub(crate) fn doc_text(attrs: &[syn::Attribute]) -> String {
+    let mut lines = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("doc")) {
+        if let syn::Meta::NameValue(pair) = &attr.meta
+            && let syn::Expr::Lit(literal) = &pair.value
+            && let syn::Lit::Str(text) = &literal.lit
+        {
+            lines.push(text.value().trim().to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// Comments on the given one-based lines, one entry per line of comment text.
+/// The range must start outside any string or comment.
+pub(crate) fn comments_between(lines: &[&str], start: usize, end: usize) -> Vec<Comment> {
+    let mut found = Vec::new();
+    let mut state = Lexed::Code;
+    let numbered = lines.iter().enumerate();
+    for (index, line) in numbered.take(end).skip(start.saturating_sub(1)) {
+        let mut text = String::new();
+        let mut has_code = false;
+        let mut rest = *line;
+        while let Some(first) = rest.chars().next() {
+            let (used, next) = state.step(rest);
+            let used = used.max(first.len_utf8());
+            if matches!(state, Lexed::Block(_)) || matches!(next, Lexed::Block(_)) {
+                text.push_str(&rest[..used]);
+            } else if state == Lexed::Code && rest.starts_with("//") {
+                text.push_str(rest);
+                break;
+            } else {
+                has_code |= !first.is_whitespace();
+            }
+            state = next;
+            rest = &rest[used..];
+        }
+        if !text.trim().is_empty() {
+            found.push(Comment {
+                line: index + 1,
+                text: text.trim().to_string(),
+                standalone: !has_code,
+            });
+        }
+    }
+    found
+}
+
+/// Just enough of Rust's lexical grammar to tell comments from strings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lexed {
+    Code,
+    /// Inside `/* */`, which nests.
+    Block(usize),
+    Text,
+    /// Inside a raw string closed by this many `#`.
+    Raw(usize),
+}
+
+impl Lexed {
+    /// Consume one lexical step of `rest`: bytes used and the state after them.
+    fn step(self, rest: &str) -> (usize, Self) {
+        match self {
+            Self::Code if rest.starts_with("/*") => (2, Self::Block(1)),
+            Self::Code if rest.starts_with('"') => (1, Self::Text),
+            Self::Code if rest.starts_with('r') => raw_string(rest).unwrap_or((1, self)),
+            Self::Code if rest.starts_with('\'') => (char_literal(rest), self),
+            Self::Block(depth) if rest.starts_with("/*") => (2, Self::Block(depth + 1)),
+            Self::Block(1) if rest.starts_with("*/") => (2, Self::Code),
+            Self::Block(depth) if rest.starts_with("*/") => (2, Self::Block(depth - 1)),
+            Self::Text if rest.starts_with('\\') => {
+                let escaped = rest[1..].chars().next().map_or(0, char::len_utf8);
+                (1 + escaped, self)
+            }
+            Self::Text if rest.starts_with('"') => (1, Self::Code),
+            Self::Raw(hashes) if rest.starts_with('"') => {
+                let closing = rest[1..].bytes().take_while(|b| *b == b'#').count();
+                if closing >= hashes {
+                    (1 + hashes, Self::Code)
+                } else {
+                    (1, self)
+                }
+            }
+            _ => (1, self),
+        }
+    }
+}
+
+fn raw_string(rest: &str) -> Option<(usize, Lexed)> {
+    let hashes = rest[1..].bytes().take_while(|b| *b == b'#').count();
+    rest[1 + hashes..]
+        .starts_with('"')
+        .then_some((2 + hashes, Lexed::Raw(hashes)))
+}
+
+/// Length of `'"'` or `'\\''`; a lifetime is just its quote mark.
+fn char_literal(rest: &str) -> usize {
+    let mut chars = rest.char_indices().skip(1);
+    let Some((_, first)) = chars.next() else {
+        return 1;
+    };
+    if first == '\\' {
+        chars.next();
+        return chars.find(|(_, c)| *c == '\'').map_or(1, |(at, _)| at + 1);
+    }
+    match chars.next() {
+        Some((at, '\'')) => at + 1,
+        _ => 1,
+    }
 }
 
 pub(crate) fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
@@ -1123,6 +1234,7 @@ pub(crate) fn workspace_inherited_deps(content: Option<&str>) -> BTreeSet<String
     let Some(text) = content else {
         return inherited;
     };
+    // Cargo has already rejected invalid manifests by the time this runs.
     let Ok(doc) = toml::from_str::<toml::Value>(text) else {
         return inherited;
     };
@@ -1158,9 +1270,11 @@ fn collect_workspace_true(table: &toml::map::Map<String, toml::Value>, out: &mut
 }
 
 pub(crate) fn workspace_root_dependencies(root: &Path) -> BTreeSet<String> {
+    // Cargo has already rejected a missing or invalid root manifest.
     let Ok(text) = std::fs::read_to_string(root.join("Cargo.toml")) else {
         return BTreeSet::new();
     };
+    // As above, an invalid manifest stops the run earlier.
     let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
         return BTreeSet::new();
     };
@@ -1231,4 +1345,60 @@ pub(crate) fn has_non_exhaustive(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .any(|attr| attr.path().is_ident("non_exhaustive"))
+}
+
+pub(crate) fn use_paths(
+    tree: &syn::UseTree,
+    prefix: String,
+    output: &mut Vec<(String, Option<String>)>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => use_paths(
+            &p.tree,
+            if prefix.is_empty() {
+                p.ident.to_string()
+            } else {
+                format!("{prefix}::{}", p.ident)
+            },
+            output,
+        ),
+        syn::UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            if name == "self" && !prefix.is_empty() {
+                let alias = prefix.rsplit("::").next().map(str::to_string);
+                output.push((prefix, alias));
+            } else {
+                output.push((
+                    if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}::{name}")
+                    },
+                    Some(name),
+                ));
+            }
+        }
+        syn::UseTree::Rename(r) => output.push((
+            if prefix.is_empty() {
+                r.ident.to_string()
+            } else {
+                format!("{prefix}::{}", r.ident)
+            },
+            Some(r.rename.to_string()),
+        )),
+        syn::UseTree::Glob(_) => output.push((format!("{prefix}::*"), None)),
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                use_paths(t, prefix.clone(), output);
+            }
+        }
+    }
+}
+
+pub(crate) fn macro_exprs(mac: &syn::Macro) -> Option<Vec<syn::Expr>> {
+    use syn::parse::Parser;
+    let parsed = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse2(mac.tokens.clone())
+        .ok()?;
+    Some(parsed.into_iter().collect())
 }

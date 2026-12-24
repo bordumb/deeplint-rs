@@ -6,7 +6,7 @@ use crate::rules_common::{
 };
 use crate::source::Inventory;
 use quote::ToTokens;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -30,7 +30,7 @@ pub(crate) fn evaluate_extended(
     non_additive_features(inv, config, context, out);
     workspace_dependency_drift(inv, config, context, out);
     opaque_library_errors(inv, &aliases, config, context, out);
-    library_panic_surface(inv, config, context, out);
+    crate::rules_failures::evaluate_failures(inv, config, context, out);
     discarded_effect_results(inv, &imports, config, context, out);
     unsafe_containment(inv, config, context, out);
     blocking_in_async(inv, &aliases, config, context, out);
@@ -906,78 +906,6 @@ impl<'ast> Visit<'ast> for BoxedDynErrorFinder {
             return;
         }
         syn::visit::visit_type_path(self, node);
-    }
-}
-
-fn library_panic_surface(
-    inv: &Inventory,
-    config: &Config,
-    context: &Context,
-    out: &mut Vec<Finding>,
-) {
-    for f in inv
-        .functions
-        .iter()
-        .filter(|f| f.selected && f.is_library && !f.is_test && !f.is_index_impl)
-    {
-        let mut visitor = PanicCollector::default();
-        visitor.visit_block(&f.body);
-        let Some((_, first_span)) = visitor.sites.first() else {
-            continue;
-        };
-        let site = span_site(f, *first_span);
-        let details: Vec<Value> = visitor
-            .sites
-            .iter()
-            .map(|(kind, span)| {
-                let loc = span_site(f, *span);
-                json!({"kind":kind,"line":loc.line,"column":loc.column})
-            })
-            .collect();
-        emit(
-            out,
-            config,
-            context,
-            "library-panic-surface",
-            &site,
-            format!(
-                "{} has {} panic site(s) in library code. Investigate propagating Result or Option so callers can handle failure; retain expect() for locally proven infallible invariants.",
-                f.name,
-                visitor.sites.len()
-            ),
-            json!({"owner":f.name,"count":visitor.sites.len(),"sites":details}),
-        );
-    }
-}
-
-#[derive(Default)]
-struct PanicCollector {
-    sites: Vec<(&'static str, proc_macro2::Span)>,
-}
-
-impl<'ast> Visit<'ast> for PanicCollector {
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if node.method == "unwrap" && node.args.is_empty() {
-            self.sites.push(("unwrap", node.method.span()));
-        } else if node.method == "expect" && node.args.len() == 1 {
-            self.sites.push(("expect", node.method.span()));
-        }
-        syn::visit::visit_expr_method_call(self, node);
-    }
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if let Some(last) = node.path.segments.last() {
-            let kind = match last.ident.to_string().as_str() {
-                "panic" => Some("panic!"),
-                "todo" => Some("todo!"),
-                "unimplemented" => Some("unimplemented!"),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                self.sites.push((kind, node.path.span()));
-            }
-        }
-        syn::visit::visit_macro(self, node);
     }
 }
 

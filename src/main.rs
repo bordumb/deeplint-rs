@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use config::{Config, RULES};
-use deeplint_rs::{compare, config, model, rules, source};
+use deeplint_rs::{compare, config, model, rules, similar, source};
 use model::{Context, Diagnostic, StructureSnapshot};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,17 @@ enum Command {
         #[arg(long = "move")]
         moves: Vec<String>,
     },
+    /// List existing functions that a change may have rebuilt
+    Similar {
+        /// Branch, tag or commit the change started from
+        #[arg(long)]
+        base: String,
+        #[arg(long, default_value = "text", value_parser = ["text", "ndjson"])]
+        format: String,
+        /// Most functions to report, strongest matches first
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -69,6 +80,11 @@ fn main() {
             format,
             moves,
         } => compare::run(&base, &candidate, &format, &moves),
+        Command::Similar {
+            base,
+            format,
+            limit,
+        } => similar::run(&base, &format, limit),
         Command::Check {
             paths,
             format,
@@ -483,6 +499,7 @@ fn host_target() -> String {
             text.lines()
                 .find_map(|line| line.strip_prefix("host: ").map(str::to_string))
         })
+        // Fallback for a missing or broken rustc: cfg checks then know only the arch.
         .unwrap_or_else(|| std::env::consts::ARCH.to_string())
 }
 

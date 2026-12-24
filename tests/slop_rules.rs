@@ -599,6 +599,147 @@ fn weak_test_assertion_detects_hollow_opaque_and_tautological_tests() {
     );
 }
 
+const HELPER_LIB: &str = r#"
+#[cfg(test)]
+mod testutil;
+pub mod engine;
+pub mod sibling;
+
+pub struct Meter(pub u32);
+impl Meter {
+    pub fn run(&self) -> u32 {
+        assert!(self.0 < 100, "production invariant");
+        self.0
+    }
+}
+"#;
+
+const HELPER_TESTUTIL: &str = r#"
+pub(crate) struct Tester { expected: u32 }
+impl Tester {
+    pub(crate) fn new() -> Tester { Tester { expected: 0 } }
+    pub(crate) fn expected(mut self, value: u32) -> Self { self.expected = value; self }
+    pub(crate) fn run(&self) { self.compare(4); }
+    fn compare(&self, got: u32) { assert_eq!(self.expected, got); }
+}
+
+pub(crate) struct Recorder;
+impl Recorder {
+    pub(crate) fn new() -> Recorder { Recorder }
+    pub(crate) fn run(&self) { println!("recorded"); }
+}
+
+pub(crate) fn tester() -> Tester { Tester::new() }
+pub(crate) fn compare_all(got: u32) { assert_eq!(got, 4); }
+pub(crate) fn print_all(got: u32) { println!("{got}"); }
+"#;
+
+const HELPER_SIBLING: &str = r#"
+use super::*;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn inspect(got: u32) { assert_eq!(got, 4); }
+    #[test]
+    fn local_helper() { inspect(4); }
+}
+"#;
+
+const HELPER_ENGINE: &str = r#"
+use super::*;
+#[cfg(test)]
+mod tests {
+    use crate::{Meter, testutil::{self, Recorder, Tester as Case}};
+
+    fn local_wrapper() { Case::new().run(); }
+    fn inspect(got: u32) { println!("{got}"); }
+
+    #[test]
+    fn nested_helper() {
+        fn case(got: u32) { assert_eq!(got, 4); }
+        case(4);
+    }
+    #[test]
+    fn hollow_uncalled_nested_helper() {
+        fn case(got: u32) { assert_eq!(got, 4); }
+        println!("skipped");
+    }
+    #[test]
+    fn hollow_name_shared_with_sibling_module() { inspect(4); }
+
+    #[test]
+    fn chained_helper() { Case::new().expected(4).run(); }
+    #[test]
+    fn bound_helper() { let case = Case::new(); case.run(); }
+    #[test]
+    fn module_qualified_helper() { testutil::compare_all(4); }
+    #[test]
+    fn factory_helper() { testutil::tester().expected(4).run(); }
+    #[test]
+    fn wrapped_helper() { local_wrapper(); }
+    #[test]
+    fn function_scoped_import() { use crate::testutil::compare_all as same; same(4); }
+
+    #[test]
+    fn hollow_same_method_name() { Recorder::new().run(); }
+    #[test]
+    fn hollow_print_helper() { testutil::print_all(4); }
+    #[test]
+    fn hollow_production_assert() { Meter(3).run(); }
+
+    mod nested {
+        use super::*;
+        #[test]
+        fn inherited_import() { Case::new().run(); }
+        #[test]
+        fn hollow_inherited_import() { Recorder::new().run(); }
+    }
+}
+"#;
+
+#[test]
+fn weak_test_assertion_follows_helpers_into_other_test_modules() {
+    let dir = project(HELPER_LIB, "");
+    fs::write(dir.path().join("src/testutil.rs"), HELPER_TESTUTIL).unwrap();
+    fs::write(dir.path().join("src/engine.rs"), HELPER_ENGINE).unwrap();
+    fs::write(dir.path().join("src/sibling.rs"), HELPER_SIBLING).unwrap();
+    fs::create_dir_all(dir.path().join("tests/common")).unwrap();
+    fs::write(
+        dir.path().join("tests/common/mod.rs"),
+        "mod rig;\npub use rig::Rig;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/common/rig.rs"),
+        "pub struct Rig;\nimpl Rig {\n    pub fn holds(&self) { assert!(std::env::args().count() > 0); }\n    pub fn touch(&self) {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/integration.rs"),
+        "mod common;\nuse common::*;\n#[test]\nfn reexported_helper() { Rig.holds(); }\n#[test]\nfn hollow_reexported() { Rig.touch(); }\n",
+    )
+    .unwrap();
+
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let owners: Vec<&str> = findings(&records, "weak-test-assertion")
+        .iter()
+        .map(|h| h["evidence"]["owner"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        owners,
+        vec![
+            "fixture::engine::tests::hollow_uncalled_nested_helper",
+            "fixture::engine::tests::hollow_name_shared_with_sibling_module",
+            "fixture::engine::tests::hollow_same_method_name",
+            "fixture::engine::tests::hollow_print_helper",
+            "fixture::engine::tests::hollow_production_assert",
+            "fixture::engine::tests::nested::hollow_inherited_import",
+            "integration::hollow_reexported",
+        ]
+    );
+}
+
 #[test]
 fn micro_helper_duplication_catches_cross_module_clones_and_honors_exemptions() {
     let dir = project(MICRO_HELPER_FIXTURE, "");

@@ -17,8 +17,8 @@ allowed = ["deeplint_rs::model"]
 
 [[module_policies]]
 name = "Keep source adapters independent of rule evaluation"
-modules = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts"]
-allowed = ["deeplint_rs::model", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts"]
+modules = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts", "deeplint_rs::source_test_helpers"]
+allowed = ["deeplint_rs::model", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts", "deeplint_rs::source_test_helpers"]
 
 [[module_policies]]
 name = "Keep rules_common a pure leaf for rule evaluators"
@@ -33,4 +33,24 @@ allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "
 [[module_policies]]
 name = "Keep rules_extended acyclic with rules"
 modules = ["deeplint_rs::rules_extended"]
-allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules_common", "deeplint_rs::rules_slop"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules_common", "deeplint_rs::rules_slop", "deeplint_rs::rules_failures"]
+
+[[module_policies]]
+name = "Keep rules_failures acyclic with the other rule modules"
+modules = ["deeplint_rs::rules_failures"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::rules_common"]
+
+[[module_policies]]
+name = "Keep the git adapter independent of analysis"
+modules = ["deeplint_rs::similar_git"]
+allowed = ["deeplint_rs::model"]
+
+[[module_policies]]
+name = "Keep function extraction free of git and ranking"
+modules = ["deeplint_rs::similar_functions"]
+allowed = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts"]
+
+[[module_policies]]
+name = "Keep similar independent of rule evaluation"
+modules = ["deeplint_rs::similar"]
+allowed = ["deeplint_rs::model", "deeplint_rs::similar_functions", "deeplint_rs::similar_git"]

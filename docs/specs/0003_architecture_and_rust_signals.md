@@ -38,7 +38,7 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces 
 | `non-additive-feature` | `advisory` | Negated feature guards and mutually exclusive `compile_error!` feature guards |
 | `workspace-dependency-drift` | `advisory` | Workspace dependency version/`default-features`/`workspace = true` drift and undeclared `cfg(feature = ...)` |
 | `opaque-library-error` | `advisory` | Public library functions returning `anyhow::Result` or `Box<dyn Error>` |
-| `library-panic-surface` | `advisory` | Non-test library functions calling `unwrap`, `expect`, `panic!`, `todo!`, or `unimplemented!` |
+| `library-panic-surface` | `advisory` | Non-test library functions with an avoidable panic; stated invariants and other cases in Spec 0005 are exempt |
 | `discarded-effect-result` | `advisory` | Configured `[[effect_result_policies]]` calls discarded via `let _ =` or `.ok()` |
 | `unsafe-outside-allowed-modules` | `advisory` | Non-test `unsafe` blocks/items outside `review.unsafe_allowed_modules` or missing adjacent `// SAFETY:` |
 | `blocking-in-async` | `advisory` | Blocking stdlib calls inside `async fn` / `async {}` outside `spawn_blocking` |

@@ -174,11 +174,21 @@ pub const RULES: &[RuleSpec] = &[
         "library-panic-surface",
         Severity::Advisory,
         "non-test library functions",
-        "Panicking inside library code denies callers the chance to handle failures or preserve partial outcomes.",
-        "A non-test library function calls unwrap(), expect(), panic!(), todo!(), or unimplemented!().",
-        "Binary targets, test code, and Result-returning error propagation are exempt.",
-        "Propagate a structured Result or Option to the caller instead of panicking.",
-        "Infallible invariants proven locally may legitimately use expect with a clear reason."
+        "Panicking on bad input or a failed operation denies callers the chance to handle it.",
+        "A library function unwraps a parse or read, compares floats with partial_cmp().unwrap(), or calls todo!().",
+        "expect() that states an invariant or names a constant, lock poisoning, literal inputs, documented # Panics, tests and binaries are exempt.",
+        "Return an error for bad input; state why an internal invariant holds in expect().",
+        "A stated invariant is taken at its word; syntax cannot prove it."
+    ),
+    rule!(
+        "silent-fallback",
+        Severity::Advisory,
+        "non-test functions",
+        "A failed parse, decode or read that becomes an ordinary value looks like real data to every caller.",
+        "price.parse().unwrap_or(0.0), Err(_) => 0, or filter_map(|r| r.parse().ok()).",
+        "Returning None or an error, logging, a boolean probe, and a comment or doc that explains the failure are exempt.",
+        "Return or record the failure, and keep absent input distinct from malformed input.",
+        "Only standard and common data-format calls are recognized; an if-let without else and workspace functions are not."
     ),
     rule!(
         "discarded-effect-result",

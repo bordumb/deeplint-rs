@@ -1,27 +1,31 @@
 use crate::model::WeakTestFact;
 use crate::source_facts::{self as facts, FactContext};
+use crate::source_test_helpers::{self as helpers, TestHelperIndex};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use syn::parse::Parser;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 pub(crate) fn collect_weak_tests_in_module(
     ctx: &FactContext<'_>,
     items: &[syn::Item],
+    index: &mut TestHelperIndex,
     out: &mut Vec<WeakTestFact>,
 ) {
     let active_fns = active_module_fns(ctx, items);
+    index.record_imports(ctx, items);
+    if ctx.is_test {
+        record_shared_helpers(ctx, items, &active_fns, index);
+    }
     if !active_fns.iter().any(|func| is_test_fn(&func.attrs)) {
         return;
     }
     let verifying_helpers = compute_verifying_helpers(ctx, items, &active_fns);
     for func in active_fns {
         if is_test_fn(&func.attrs) {
-            inspect_test_fn(ctx, func, &verifying_helpers, out);
+            inspect_test_fn(ctx, func, &verifying_helpers, index, out);
         }
     }
 }
@@ -30,6 +34,7 @@ pub(crate) fn collect_weak_tests_cfg_mod(
     ctx: &FactContext<'_>,
     module_dir: &Path,
     item: &syn::ItemMod,
+    index: &mut TestHelperIndex,
     out: &mut Vec<WeakTestFact>,
 ) {
     if facts::cfg_active(&item.attrs, ctx.features, ctx.target_triple, true) == Ok(false) {
@@ -44,7 +49,7 @@ pub(crate) fn collect_weak_tests_cfg_mod(
             is_non_prod: true,
             ..*ctx
         };
-        scan_cfg_test_items(&child_ctx, &child_dir, content, out);
+        scan_cfg_test_items(&child_ctx, &child_dir, content, index, out);
         return;
     }
     let file = facts::out_of_line_mod_file(ctx.path, module_dir, item);
@@ -65,19 +70,20 @@ pub(crate) fn collect_weak_tests_cfg_mod(
         is_non_prod: true,
         ..*ctx
     };
-    scan_cfg_test_items(&child_ctx, &child_dir, &ast.items, out);
+    scan_cfg_test_items(&child_ctx, &child_dir, &ast.items, index, out);
 }
 
 fn scan_cfg_test_items(
     ctx: &FactContext<'_>,
     module_dir: &Path,
     items: &[syn::Item],
+    index: &mut TestHelperIndex,
     out: &mut Vec<WeakTestFact>,
 ) {
-    collect_weak_tests_in_module(ctx, items, out);
+    collect_weak_tests_in_module(ctx, items, index, out);
     for item in items {
         if let syn::Item::Mod(m) = item {
-            collect_weak_tests_cfg_mod(ctx, module_dir, m, out);
+            collect_weak_tests_cfg_mod(ctx, module_dir, m, index, out);
         }
     }
 }
@@ -97,7 +103,7 @@ fn active_module_fns<'a>(ctx: &FactContext<'_>, items: &'a [syn::Item]) -> Vec<&
         .collect()
 }
 
-fn is_test_fn(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn is_test_fn(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().segments.last().is_some_and(|seg| {
             matches!(
@@ -134,7 +140,14 @@ fn compute_verifying_helpers(
             );
         }
     }
-    collect_impl_helper_blocks(ctx, items, &mut helpers, &mut verified);
+    for (_, method) in active_impl_methods(ctx, items) {
+        register_helper_block(
+            method.sig.ident.to_string(),
+            &method.block,
+            &mut helpers,
+            &mut verified,
+        );
+    }
     for _ in 0..6 {
         let mut changed = false;
         for (name, calls) in &helpers {
@@ -150,33 +163,47 @@ fn compute_verifying_helpers(
     verified
 }
 
-fn collect_impl_helper_blocks(
+/// Records helpers that tests in other modules of the target can call.
+fn record_shared_helpers(
     ctx: &FactContext<'_>,
     items: &[syn::Item],
-    helpers: &mut BTreeMap<String, BTreeSet<String>>,
-    verified: &mut BTreeSet<String>,
+    fns: &[&syn::ItemFn],
+    index: &mut TestHelperIndex,
 ) {
+    for func in fns.iter().filter(|func| !is_test_fn(&func.attrs)) {
+        let asserts = summarize_verification(&func.block, true).direct_verify;
+        index.record_function(ctx, func, asserts);
+    }
+    for (self_ty, method) in active_impl_methods(ctx, items) {
+        let asserts = summarize_verification(&method.block, true).direct_verify;
+        index.record_method(ctx, self_ty, method, asserts);
+    }
+}
+
+fn active_impl_methods<'a>(
+    ctx: &FactContext<'_>,
+    items: &'a [syn::Item],
+) -> Vec<(&'a syn::Type, &'a syn::ImplItemFn)> {
+    let active = |attrs: &[syn::Attribute]| {
+        facts::cfg_active(attrs, ctx.features, ctx.target_triple, true) != Ok(false)
+    };
+    let mut methods = Vec::new();
     for item in items {
         let syn::Item::Impl(imp) = item else {
             continue;
         };
-        if facts::cfg_active(&imp.attrs, ctx.features, ctx.target_triple, true) == Ok(false) {
+        if !active(&imp.attrs) {
             continue;
         }
         for member in &imp.items {
             if let syn::ImplItem::Fn(method) = member
-                && facts::cfg_active(&method.attrs, ctx.features, ctx.target_triple, true)
-                    != Ok(false)
+                && active(&method.attrs)
             {
-                register_helper_block(
-                    method.sig.ident.to_string(),
-                    &method.block,
-                    helpers,
-                    verified,
-                );
+                methods.push((&*imp.self_ty, method));
             }
         }
     }
+    methods
 }
 
 fn register_helper_block(
@@ -199,28 +226,47 @@ fn inspect_test_fn(
     ctx: &FactContext<'_>,
     func: &syn::ItemFn,
     verifying_helpers: &BTreeSet<String>,
+    index: &mut TestHelperIndex,
     out: &mut Vec<WeakTestFact>,
 ) {
     let fn_name = func.sig.ident.to_string();
     let owner = format!("{}::{fn_name}", ctx.module);
     let summary = summarize_verification(&func.block, false);
+    let nested = nested_verifying_fns(&func.block, verifying_helpers);
     let calls_verifying = summary
         .called_leaves
         .iter()
-        .any(|callee| verifying_helpers.contains(callee));
+        .any(|callee| verifying_helpers.contains(callee) || nested.contains(callee));
     let exempt_no_assert =
         has_should_panic(&func.attrs) || !matches!(func.sig.output, syn::ReturnType::Default);
     if !exempt_no_assert && !summary.direct_verify && !calls_verifying {
-        push_fact(
+        let fact = weak_fact(
             ctx,
             &owner,
             "no-assertion",
             format!("fn {fn_name}"),
             func.sig.span(),
-            out,
         );
+        index.defer(fact, helpers::call_refs(ctx.module, None, &func.block));
     }
     collect_weak_assert_macros(ctx, &owner, &fn_name, &func.block, out);
+}
+
+/// Names functions declared inside a test body that assert or call a verifying helper.
+fn nested_verifying_fns(
+    block: &syn::Block,
+    verifying_helpers: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut nested = BTreeSet::new();
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(syn::Item::Fn(func)) = stmt {
+            let summary = summarize_verification(&func.block, true);
+            if summary.direct_verify || !summary.called_leaves.is_disjoint(verifying_helpers) {
+                nested.insert(func.sig.ident.to_string());
+            }
+        }
+    }
+    nested
 }
 
 fn push_fact(
@@ -231,14 +277,24 @@ fn push_fact(
     span: Span,
     out: &mut Vec<WeakTestFact>,
 ) {
-    out.push(WeakTestFact {
+    out.push(weak_fact(ctx, owner, kind, detail, span));
+}
+
+fn weak_fact(
+    ctx: &FactContext<'_>,
+    owner: &str,
+    kind: &'static str,
+    detail: String,
+    span: Span,
+) -> WeakTestFact {
+    WeakTestFact {
         owner: owner.to_string(),
         module: ctx.module.to_string(),
         kind,
         detail,
         site: facts::site(ctx.root, ctx.path, span),
         selected: ctx.selected,
-    });
+    }
 }
 
 #[derive(Default)]
@@ -469,7 +525,7 @@ fn is_uninspected_err_binding(ident: &str, usage: &IdentUsage) -> bool {
 
 fn opaque_is_err_target(mac: &syn::Macro) -> Option<(String, Option<String>)> {
     let name = mac.path.segments.last()?.ident.to_string();
-    let args = parse_macro_exprs(mac)?;
+    let args = facts::macro_exprs(mac)?;
     let cond = match name.as_str() {
         "assert" | "debug_assert" => args.first()?,
         "assert_eq" | "debug_assert_eq" if args.len() >= 2 => {
@@ -505,7 +561,7 @@ fn extract_is_err_receiver(expr: &syn::Expr) -> Option<&syn::Expr> {
 
 fn tautological_assert_detail(mac: &syn::Macro, allow_reflexive: bool) -> Option<String> {
     let name = mac.path.segments.last()?.ident.to_string();
-    let args = parse_macro_exprs(mac)?;
+    let args = facts::macro_exprs(mac)?;
     match name.as_str() {
         "assert" | "debug_assert" => tautological_cond(peel_expr(args.first()?), allow_reflexive),
         "assert_eq" | "debug_assert_eq" if !allow_reflexive && args.len() >= 2 => {
@@ -600,13 +656,6 @@ fn is_reflexivity_test_name(fn_name: &str) -> bool {
         || lower.contains("partial_eq")
         || lower.contains("_eq")
         || lower.starts_with("eq_")
-}
-
-fn parse_macro_exprs(mac: &syn::Macro) -> Option<Vec<syn::Expr>> {
-    let parsed = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-        .parse2(mac.tokens.clone())
-        .ok()?;
-    Some(parsed.into_iter().collect())
 }
 
 fn peel_expr(mut expr: &syn::Expr) -> &syn::Expr {

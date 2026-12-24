@@ -161,7 +161,19 @@ pub struct Function {
     pub return_type_paths: Vec<String>,
     pub body: syn::Block,
     pub output: syn::ReturnType,
+    /// Documentation text, one line per `#[doc]` attribute.
+    pub doc: String,
+    /// Comments inside the function, line by line in source order.
+    pub comments: Vec<Comment>,
     pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Comment {
+    pub line: usize,
+    pub text: String,
+    /// The comment is the only thing on its line.
+    pub standalone: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -4,6 +4,7 @@ use crate::model::{
     UnsafeFact, ValidatorFact, WeakTestFact,
 };
 use crate::source_facts as facts;
+use crate::source_test_helpers::TestHelperIndex;
 use proc_macro2::Span;
 use quote::ToTokens;
 use rayon::prelude::*;
@@ -32,6 +33,7 @@ pub struct Inventory {
     pub ambient_statics: Vec<AmbientStaticFact>,
     pub test_hazards: Vec<TestHazardFact>,
     pub weak_tests: Vec<WeakTestFact>,
+    pub(crate) test_helpers: TestHelperIndex,
     pub diagnostics: Vec<Diagnostic>,
     pub macro_gaps: BTreeMap<(String, String), (Site, usize)>,
     pub cfg_wrapper_macros: BTreeMap<String, Vec<syn::Attribute>>,
@@ -492,6 +494,8 @@ fn collect_target(
         &mut local,
         &mut BTreeSet::new(),
     );
+    let unresolved = std::mem::take(&mut local.test_helpers).unresolved();
+    local.weak_tests.extend(unresolved);
     inventory.append_local(local);
 }
 
@@ -824,6 +828,7 @@ fn scan_items_scoped(
     crate::source_test_facts::collect_weak_tests_in_module(
         &scope.fact_ctx(),
         items,
+        &mut inv.test_helpers,
         &mut inv.weak_tests,
     );
     for (idx, item) in items.iter().enumerate() {
@@ -845,6 +850,7 @@ fn scan_items_scoped(
                     &scope.fact_ctx(),
                     scope.module_dir,
                     m,
+                    &mut inv.test_helpers,
                     &mut inv.weak_tests,
                 );
             }
@@ -1010,8 +1016,11 @@ fn scan_free_fn(scope: &ScanScope<'_>, function_item: &syn::ItemFn, inv: &mut In
     record_function(
         scope,
         &owner,
-        &function_item.sig,
-        &function_item.block,
+        FunctionSyntax {
+            attrs: &function_item.attrs,
+            sig: &function_item.sig,
+            body: &function_item.block,
+        },
         is_pub,
         scope.module_is_doc_hidden || facts::is_doc_hidden(&function_item.attrs),
         inv,
@@ -1080,7 +1089,7 @@ fn scan_module(
 
 fn scan_use(scope: &ScanScope<'_>, item: &syn::ItemUse, inv: &mut Inventory) {
     let mut paths = Vec::new();
-    use_paths(&item.tree, String::new(), &mut paths);
+    facts::use_paths(&item.tree, String::new(), &mut paths);
     for (raw, alias) in paths {
         inv.imports.push(Import {
             from: scope.module.to_string(),
@@ -1095,15 +1104,23 @@ fn scan_use(scope: &ScanScope<'_>, item: &syn::ItemUse, inv: &mut Inventory) {
     }
 }
 
+/// The syntax of one function, whichever kind of item declared it.
+#[derive(Clone, Copy)]
+struct FunctionSyntax<'a> {
+    attrs: &'a [syn::Attribute],
+    sig: &'a syn::Signature,
+    body: &'a syn::Block,
+}
+
 fn record_function(
     scope: &ScanScope<'_>,
     owner: &str,
-    sig: &syn::Signature,
-    body: &syn::Block,
+    syntax: FunctionSyntax<'_>,
     is_public: bool,
     is_doc_hidden: bool,
     inv: &mut Inventory,
 ) {
+    let FunctionSyntax { sig, body, .. } = syntax;
     let qualified = format!("{owner}::{}", sig.ident);
     collect_block_imports(
         scope.root,
@@ -1118,7 +1135,7 @@ fn record_function(
     let ctx = scope.fact_ctx();
     facts::collect_block_ambient_statics(&ctx, body, &mut inv.ambient_statics);
     inv.functions
-        .push(function(&ctx, owner, sig, body, is_public, is_doc_hidden));
+        .push(function(&ctx, owner, syntax, is_public, is_doc_hidden));
     collect_nested_functions(
         &ctx,
         &qualified,
@@ -1223,8 +1240,11 @@ fn scan_impl_method(
     record_function(
         scope,
         mctx.owner,
-        &method.sig,
-        &method.block,
+        FunctionSyntax {
+            attrs: &method.attrs,
+            sig: &method.sig,
+            body: &method.block,
+        },
         matches!(method.vis, syn::Visibility::Public(_)) && mctx.is_inherent,
         mctx.impl_hidden || facts::is_doc_hidden(&method.attrs),
         inv,
@@ -1298,8 +1318,11 @@ fn scan_trait_methods(
             record_function(
                 scope,
                 owner,
-                &method.sig,
-                body,
+                FunctionSyntax {
+                    attrs: &method.attrs,
+                    sig: &method.sig,
+                    body,
+                },
                 true,
                 scope.module_is_doc_hidden || facts::is_doc_hidden(&method.attrs),
                 inv,
@@ -1530,7 +1553,7 @@ fn scan_cfg_wrapper_macro(
     }
 }
 
-fn module_directory(path: &Path, is_root: bool) -> PathBuf {
+pub(crate) fn module_directory(path: &Path, is_root: bool) -> PathBuf {
     let parent = path.parent().unwrap_or(Path::new("."));
     if is_root {
         return parent.to_path_buf();
@@ -1539,50 +1562,6 @@ fn module_directory(path: &Path, is_root: bool) -> PathBuf {
         Some("lib" | "main" | "mod") => parent.to_path_buf(),
         Some(stem) => parent.join(stem),
         None => parent.to_path_buf(),
-    }
-}
-
-fn use_paths(tree: &syn::UseTree, prefix: String, output: &mut Vec<(String, Option<String>)>) {
-    match tree {
-        syn::UseTree::Path(p) => use_paths(
-            &p.tree,
-            if prefix.is_empty() {
-                p.ident.to_string()
-            } else {
-                format!("{prefix}::{}", p.ident)
-            },
-            output,
-        ),
-        syn::UseTree::Name(n) => {
-            let name = n.ident.to_string();
-            if name == "self" && !prefix.is_empty() {
-                let alias = prefix.rsplit("::").next().map(str::to_string);
-                output.push((prefix, alias));
-            } else {
-                output.push((
-                    if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{prefix}::{name}")
-                    },
-                    Some(name),
-                ));
-            }
-        }
-        syn::UseTree::Rename(r) => output.push((
-            if prefix.is_empty() {
-                r.ident.to_string()
-            } else {
-                format!("{prefix}::{}", r.ident)
-            },
-            Some(r.rename.to_string()),
-        )),
-        syn::UseTree::Glob(_) => output.push((format!("{prefix}::*"), None)),
-        syn::UseTree::Group(g) => {
-            for t in &g.items {
-                use_paths(t, prefix.clone(), output);
-            }
-        }
     }
 }
 
@@ -1648,8 +1627,11 @@ impl<'ast> Visit<'ast> for NestedFunctions<'_> {
         self.output.push(function(
             self.ctx,
             &self.owner,
-            &item.sig,
-            &item.block,
+            FunctionSyntax {
+                attrs: &item.attrs,
+                sig: &item.sig,
+                body: &item.block,
+            },
             false,
             false,
         ));
@@ -1672,7 +1654,7 @@ struct BlockImports<'a> {
 impl<'ast> Visit<'ast> for BlockImports<'_> {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         let mut paths = Vec::new();
-        use_paths(&item.tree, String::new(), &mut paths);
+        facts::use_paths(&item.tree, String::new(), &mut paths);
         for (raw, alias) in paths {
             self.output.push(Import {
                 from: self.module.to_string(),
@@ -1691,11 +1673,11 @@ impl<'ast> Visit<'ast> for BlockImports<'_> {
 fn function(
     ctx: &facts::FactContext<'_>,
     owner: &str,
-    sig: &syn::Signature,
-    body: &syn::Block,
+    syntax: FunctionSyntax<'_>,
     is_public: bool,
     is_doc_hidden: bool,
 ) -> Function {
+    let FunctionSyntax { attrs, sig, body } = syntax;
     let params = sig
         .inputs
         .iter()
@@ -1707,16 +1689,7 @@ fn function(
             syn::FnArg::Receiver(_) => Some("self".to_string()),
         })
         .collect();
-    let mut param_types = Vec::new();
-    for arg in &sig.inputs {
-        if let syn::FnArg::Typed(pat) = arg {
-            param_types.extend(facts::extract_type_paths(&pat.ty));
-        }
-    }
-    let return_type_paths = match &sig.output {
-        syn::ReturnType::Default => Vec::new(),
-        syn::ReturnType::Type(_, ty) => facts::extract_type_paths(ty),
-    };
+    let (param_types, return_type_paths) = signature_types(sig);
     Function {
         name: format!("{owner}::{}", sig.ident),
         module: ctx.module.to_string(),
@@ -1733,7 +1706,7 @@ fn function(
         is_index_impl: false,
         is_trait_impl: false,
         is_library: ctx.is_library,
-        is_test: ctx.is_test,
+        is_test: ctx.is_test || crate::source_test_facts::is_test_fn(attrs),
         is_async: sig.asyncness.is_some(),
         receiver_kind: facts::receiver_kind(sig),
         params,
@@ -1741,8 +1714,29 @@ fn function(
         return_type_paths,
         body: body.clone(),
         output: sig.output.clone(),
+        doc: facts::doc_text(attrs),
+        comments: facts::comments_between(
+            ctx.lines,
+            sig.span().start().line,
+            body.span().end().line,
+        ),
         selected: ctx.selected,
     }
+}
+
+/// Type paths named by the parameters and by the return type.
+fn signature_types(sig: &syn::Signature) -> (Vec<String>, Vec<String>) {
+    let mut params = Vec::new();
+    for arg in &sig.inputs {
+        if let syn::FnArg::Typed(pat) = arg {
+            params.extend(facts::extract_type_paths(&pat.ty));
+        }
+    }
+    let output = match &sig.output {
+        syn::ReturnType::Default => Vec::new(),
+        syn::ReturnType::Type(_, ty) => facts::extract_type_paths(ty),
+    };
+    (params, output)
 }
 
 fn site(root: &Path, path: &Path, span: Span) -> Site {
