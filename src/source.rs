@@ -1,5 +1,5 @@
 use crate::model::{
-    AllowAttrFact, AmbientStaticFact, CrateAllowFact, Declaration, Diagnostic, EnumFact,
+    AllowAttrFact, AmbientStaticFact, CrateAllowFact, Declaration, Diagnostic,
     ExclusiveFeatureGuard, FeatureCfgFact, Function, GuardrailFact, Import, Module, PublicItemFact,
     Site, StructFact, TestHazardFact, TraitFact, UnsafeFact, ValidatorFact, WeakTestFact,
 };
@@ -23,7 +23,6 @@ pub struct Inventory {
     pub functions: Vec<Function>,
     pub declarations: Vec<Declaration>,
     pub structs: Vec<StructFact>,
-    pub enums: Vec<EnumFact>,
     pub validators: Vec<ValidatorFact>,
     pub public_items: Vec<PublicItemFact>,
     pub traits: Vec<TraitFact>,
@@ -53,7 +52,6 @@ pub struct Package {
     pub name: String,
     pub manifest_path: String,
     pub dependencies: Vec<Dependency>,
-    pub declared_features: BTreeSet<String>,
     pub workspace_inherited_deps: BTreeSet<String>,
     pub selected: bool,
 }
@@ -76,7 +74,6 @@ struct ScanTarget {
     name: String,
     key: String,
     is_library: bool,
-    is_bin: bool,
     is_test: bool,
     is_non_prod: bool,
     selected: bool,
@@ -296,7 +293,6 @@ fn register_package(
         &resolved
     };
     let dependencies = dependency_facts(discovery.root, manifest_path, package, content.as_deref());
-    let declared_features = declared_features(package, &dependencies);
     let workspace_inherited_deps = facts::workspace_inherited_deps(content.as_deref());
     let rel_manifest = manifest_path
         .strip_prefix(discovery.root)
@@ -308,7 +304,6 @@ fn register_package(
         name: name.to_string(),
         manifest_path: rel_manifest,
         dependencies,
-        declared_features,
         workspace_inherited_deps,
         selected: discovery.selections.is_empty()
             || discovery.selections.iter().any(|selection| {
@@ -491,7 +486,6 @@ fn build_scan_target(
                 "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
             )
         }),
-        is_bin: kinds.contains(&"bin"),
         is_test: kinds.contains(&"test"),
         is_non_prod: kinds
             .iter()
@@ -550,7 +544,6 @@ fn collect_target(
         package: &target.package_name,
         target: &target.key,
         is_library: target.is_library,
-        is_bin: target.is_bin,
         is_test: target.is_test,
         is_non_prod: target.is_non_prod,
         module_is_public: true,
@@ -585,7 +578,6 @@ impl Inventory {
         self.imports.append(&mut local.imports);
         self.functions.append(&mut local.functions);
         self.structs.append(&mut local.structs);
-        self.enums.append(&mut local.enums);
         self.validators.append(&mut local.validators);
         self.public_items.append(&mut local.public_items);
         self.traits.append(&mut local.traits);
@@ -710,24 +702,12 @@ fn collect_resolved_graph(metadata: &Value, inventory: &mut Inventory) {
     }
 }
 
-fn declared_features(package: &Value, dependencies: &[Dependency]) -> BTreeSet<String> {
-    let mut features = BTreeSet::new();
-    if let Some(table) = package.get("features").and_then(Value::as_object) {
-        features.extend(table.keys().cloned());
-    }
-    for dep in dependencies.iter().filter(|d| d.optional) {
-        features.insert(dep.rename.clone().unwrap_or_else(|| dep.name.clone()));
-    }
-    features
-}
-
 #[derive(Clone, Copy)]
 struct FileScanConfig<'a> {
     root: &'a Path,
     package: &'a str,
     target: &'a str,
     is_library: bool,
-    is_bin: bool,
     is_test: bool,
     is_non_prod: bool,
     module_is_public: bool,
@@ -782,7 +762,6 @@ fn scan_file(
         module,
         target: cfg.target,
         is_library: cfg.is_library,
-        is_bin: cfg.is_bin,
         is_test: cfg.is_test,
         is_non_prod: cfg.is_non_prod,
         module_is_public: cfg.module_is_public,
@@ -847,7 +826,6 @@ struct ScanScope<'a> {
     module: &'a str,
     target: &'a str,
     is_library: bool,
-    is_bin: bool,
     is_test: bool,
     is_non_prod: bool,
     module_is_public: bool,
@@ -869,7 +847,6 @@ impl<'a> ScanScope<'a> {
             module: self.module,
             target: self.target,
             is_library: self.is_library,
-            is_bin: self.is_bin,
             is_test: self.is_test,
             is_non_prod: self.is_non_prod,
             selected: self.selected,
@@ -1062,7 +1039,7 @@ fn register_named_item(
         scope.target.to_string(),
         format!("{}::{ident}", scope.module),
     ));
-    record_pub_if_public(scope, vis, ident, kind, span, false, inv);
+    record_pub_if_public(scope, vis, ident, kind, span, inv);
 }
 
 fn scan_static_item(scope: &ScanScope<'_>, item: &syn::ItemStatic, inv: &mut Inventory) {
@@ -1071,15 +1048,7 @@ fn scan_static_item(scope: &ScanScope<'_>, item: &syn::ItemStatic, inv: &mut Inv
         scope.target.to_string(),
         format!("{}::{ident}", scope.module),
     ));
-    record_pub_if_public(
-        scope,
-        &item.vis,
-        &ident,
-        "static",
-        item.span(),
-        facts::is_ffi_item(&item.attrs, None),
-        inv,
-    );
+    record_pub_if_public(scope, &item.vis, &ident, "static", item.span(), inv);
     facts::collect_ambient_static(&scope.fact_ctx(), item, &mut inv.ambient_statics);
 }
 
@@ -1089,18 +1058,10 @@ fn record_pub_if_public(
     ident: &str,
     kind: &'static str,
     span: Span,
-    is_ffi: bool,
     inv: &mut Inventory,
 ) {
     if matches!(vis, syn::Visibility::Public(_)) {
-        facts::record_public_item(
-            &scope.fact_ctx(),
-            ident,
-            kind,
-            span,
-            is_ffi,
-            &mut inv.public_items,
-        );
+        facts::record_public_item(&scope.fact_ctx(), ident, kind, span, &mut inv.public_items);
     }
 }
 
@@ -1116,7 +1077,6 @@ fn scan_free_fn(scope: &ScanScope<'_>, function_item: &syn::ItemFn, inv: &mut In
             &ident,
             "fn",
             function_item.sig.span(),
-            facts::is_ffi_item(&function_item.attrs, function_item.sig.abi.as_ref()),
             &mut inv.public_items,
         );
     }
@@ -1149,7 +1109,6 @@ fn scan_module(
         &item.ident.to_string(),
         "mod",
         item.span(),
-        false,
         inv,
     );
     let child_public = scope.module_is_public && matches!(item.vis, syn::Visibility::Public(_));
@@ -1178,7 +1137,6 @@ fn scan_module(
             package: scope.package,
             target: scope.target,
             is_library: scope.is_library,
-            is_bin: scope.is_bin,
             is_test: scope.is_test,
             is_non_prod: scope.is_non_prod,
             module_is_public: child_public,
@@ -1265,7 +1223,6 @@ fn record_function_unsafe(
             owner: qualified.to_string(),
             module: scope.module.to_string(),
             kind: "unsafe-fn",
-            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line, true),
             site: loc,
             is_test: scope.is_non_prod,
             selected: scope.selected,
@@ -1286,7 +1243,6 @@ fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
             owner: owner.clone(),
             module: scope.module.to_string(),
             kind: "unsafe-impl",
-            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line, true),
             site: loc,
             is_test: scope.is_non_prod,
             selected: scope.selected,
@@ -1295,17 +1251,11 @@ fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
     facts::collect_trait_validator(scope.module, scope.selected, item, &mut inv.validators);
     let base_ty = facts::impl_base_ty(item);
     let impl_hidden = scope.module_is_doc_hidden || facts::is_doc_hidden(&item.attrs);
-    let is_index_impl = item.trait_.as_ref().is_some_and(|(_, p, _)| {
-        p.segments
-            .last()
-            .is_some_and(|s| s.ident == "Index" || s.ident == "IndexMut")
-    });
     let mctx = ImplMethodCtx {
         owner: &owner,
         base_ty: &base_ty,
         is_inherent: item.trait_.is_none(),
         impl_hidden,
-        is_index_impl,
         implements: item.trait_.as_ref().map(|(_, p, _)| facts::plain_path(p)),
         bounds: facts::trait_bounds(&item.generics),
     };
@@ -1321,7 +1271,6 @@ struct ImplMethodCtx<'a> {
     base_ty: &'a str,
     is_inherent: bool,
     impl_hidden: bool,
-    is_index_impl: bool,
     implements: Option<String>,
     bounds: Vec<(String, String)>,
 }
@@ -1361,7 +1310,6 @@ fn scan_impl_method(
         inv,
     );
     if let Some(pushed) = inv.functions.get_mut(idx) {
-        pushed.is_index_impl = mctx.is_index_impl;
         pushed.is_trait_impl = !mctx.is_inherent;
         pushed.implements.clone_from(&mctx.implements);
         pushed.bounds.extend(mctx.bounds.iter().cloned());
@@ -1378,7 +1326,6 @@ fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory)
         &item.ident.to_string(),
         "trait",
         item.span(),
-        false,
         inv,
     );
     if let Some(unsafety) = item.unsafety {
@@ -1387,7 +1334,6 @@ fn scan_trait(scope: &ScanScope<'_>, item: &syn::ItemTrait, inv: &mut Inventory)
             owner: owner.clone(),
             module: scope.module.to_string(),
             kind: "unsafe-trait",
-            has_safety_comment: facts::has_safety_comment(scope.lines, loc.line, true),
             site: loc,
             is_test: scope.is_non_prod,
             selected: scope.selected,
@@ -1457,10 +1403,9 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
         &item.ident.to_string(),
         "struct",
         item.span(),
-        false,
         inv,
     );
-    let (status_field, bool_fields, option_fields) = collect_named_struct_fields(&item.fields);
+    let (status_field, option_fields) = collect_named_struct_fields(&item.fields);
     let pub_fields = facts::collect_pub_fields(scope.root, scope.path, &item.fields);
     inv.structs.push(StructFact {
         name,
@@ -1468,10 +1413,8 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
         site: site(scope.root, scope.path, item.span()),
         is_public,
         is_externally_visible: is_public && scope.module_is_public,
-        is_config_or_cli_dto: facts::is_config_or_builder_struct(&item.ident, &item.attrs),
         is_test: scope.is_non_prod,
         status_field,
-        bool_fields,
         option_fields,
         pub_fields,
         module: scope.module.to_string(),
@@ -1479,12 +1422,11 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
     });
 }
 
-fn collect_named_struct_fields(fields: &syn::Fields) -> (Option<String>, Vec<String>, Vec<String>) {
+fn collect_named_struct_fields(fields: &syn::Fields) -> (Option<String>, Vec<String>) {
     let mut status_field = None;
-    let mut bool_fields = Vec::new();
     let mut option_fields = Vec::new();
     let syn::Fields::Named(named) = fields else {
-        return (status_field, bool_fields, option_fields);
+        return (status_field, option_fields);
     };
     for field in &named.named {
         let Some(ident) = &field.ident else { continue };
@@ -1493,47 +1435,16 @@ fn collect_named_struct_fields(fields: &syn::Fields) -> (Option<String>, Vec<Str
         if matches!(name.as_str(), "status" | "state" | "phase") && ty == "String" {
             status_field = Some(name.clone());
         }
-        if facts::is_bool_state_field_type(&field.ty) {
-            bool_fields.push(name.clone());
-        }
         if ty.starts_with("Option <") {
             option_fields.push(name);
         }
     }
-    (status_field, bool_fields, option_fields)
+    (status_field, option_fields)
 }
 
 fn scan_enum(scope: &ScanScope<'_>, item: &syn::ItemEnum, inv: &mut Inventory) {
     let ident = item.ident.to_string();
     register_named_item(scope, &item.vis, &ident, "enum", item.span(), inv);
-    let mut variants = Vec::new();
-    for variant in &item.variants {
-        if active_source(scope, &variant.attrs, variant.span(), "enum variant", inv) {
-            variants.push(variant.ident.to_string());
-        } else if facts::cfg_active(
-            &variant.attrs,
-            scope.features,
-            scope.target_triple,
-            scope.is_test,
-        )
-        .is_err()
-        {
-            return;
-        }
-    }
-    inv.enums.push(EnumFact {
-        name: format!("{}::{ident}", scope.module),
-        ident,
-        module: scope.module.to_string(),
-        target: scope.target.to_string(),
-        package: scope.package.to_string(),
-        site: site(scope.root, scope.path, item.span()),
-        variants,
-        is_public: matches!(item.vis, syn::Visibility::Public(_)),
-        is_non_exhaustive: facts::has_non_exhaustive(&item.attrs),
-        is_test: scope.is_non_prod,
-        selected: scope.selected,
-    });
 }
 
 fn scan_macro(
@@ -1730,7 +1641,6 @@ impl<'ast> Visit<'ast> for NestedFunctions<'_> {
                 owner: qualified.clone(),
                 module: self.ctx.module.to_string(),
                 kind: "unsafe-fn",
-                has_safety_comment: facts::has_safety_comment(self.ctx.lines, loc.line, true),
                 site: loc,
                 is_test: self.ctx.is_non_prod,
                 selected: self.ctx.selected,
@@ -1816,7 +1726,6 @@ fn function(
             }),
         is_public,
         is_doc_hidden,
-        is_index_impl: false,
         is_trait_impl: false,
         is_library: ctx.is_library,
         is_test: ctx.is_test || crate::source_test_facts::is_test_fn(attrs),

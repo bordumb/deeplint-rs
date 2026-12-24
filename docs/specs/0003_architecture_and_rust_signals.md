@@ -1,5 +1,7 @@
 # Spec 0003 — Extended architectural linting, Rust-specific signals, and structural comparison deltas
 
+Spec 0009 overrides the rule defaults and output order below, and lists the rules that were removed.
+
 This extends [Spec 0001](0001_initial_spec.md) and [Spec 0002](0002_comparison_and_boundary_signals.md). All analysis remains pure Rust over Cargo metadata, manifests, and `syn` ASTs without compiling or executing target code. Every rule has a single entry in the shared registry (`explain`, configuration validation, severity overrides, `per_file_ignores`, and reporting) and frames findings as reviewable evidence with a credible reason to retain the original design.
 
 ## Acceptance criteria
@@ -14,10 +16,9 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces 
 | A `pub fn` signature or `pub struct` field in a configured boundary module exposes a type imported from a forbidden crate or module. | `boundary-type-leakage` identifies the policy, owner, leaked type, resolved type, and position (`parameter`, `return`, or `field`). Private functions and allowed types produce no finding. |
 | A non-test library module calls `std::env::var` or defines a `static` `OnceLock`/`Mutex` outside `ambient_allowed_modules`. | `ambient-global-state` reports the site and ambient construct; an allowed bootstrap module or binary target is exempt. |
 | A `pub struct` exposes `pub` fields alongside a fallible constructor or validator (`new -> Result`, `validate`, `TryFrom`); a plain DTO has no validator, and a validated struct keeps fields private/`pub(crate)`. | `invariant-bypass-pub-fields` flags only the first struct, naming its `pub_fields` and `validators`. |
-| A binary crate declares `pub fn helper()`, a non-prelude module has `pub use inner::*`, and an external module imports `shop::storage::sqlite::Row` when `shop::storage` is a configured facade. | `overbroad-pub-visibility`, `wildcard-reexport`, and `facade-boundary-bypass` report each violation with exact sites; `fn main()`, prelude globs, facade-internal imports, and facade re-exports are exempt. |
-| Source uses `#[cfg(not(feature = "a"))]` or `#[cfg(all(feature = "a", feature = "b"))] compile_error!(...)`; a workspace member uses an undeclared feature or drifts from another member's version/`default-features` or `[workspace.dependencies]`. | `non-additive-feature` and `workspace-dependency-drift` report the exact sites and conflicting/undeclared values; additive `#[cfg(feature = "a")]`, declared features, and `workspace = true` inheritance are exempt. |
-| A public library function returns `anyhow::Result` or `Box<dyn Error>`, calls `.unwrap()`/`panic!()`, or discards a configured effect callee via `let _ = commit()`, `_ = commit()`, `drop(commit())` or `commit().ok()`, also from another workspace crate. | `opaque-library-error`, `library-panic-surface`, and `discarded-effect-result` report each case; binary targets, test code, and handled results are exempt. |
-| Non-test code uses `unsafe` outside `unsafe_allowed_modules` or without an adjacent `// SAFETY:` comment. | `unsafe-outside-allowed-modules` reports the site, kind, module membership, and `has_safety_comment`; allowed modules with `// SAFETY:` are exempt. |
+| A non-prelude module has `pub use inner::*`, and an external module imports `shop::storage::sqlite::Row` when `shop::storage` is a configured facade. | `wildcard-reexport` and `facade-boundary-bypass` report each violation with exact sites; prelude globs, facade-internal imports, and facade re-exports are exempt. |
+| Source uses `#[cfg(not(feature = "a"))]` or `#[cfg(all(feature = "a", feature = "b"))] compile_error!(...)`; a workspace member drifts from another member's version/`default-features` or `[workspace.dependencies]`. | `non-additive-feature` and `workspace-dependency-drift` report the exact sites and conflicting values; additive `#[cfg(feature = "a")]`, declared features, and `workspace = true` inheritance are exempt. |
+| A public library function returns `anyhow::Result` or `Box<dyn Error>`, or discards a configured effect callee via `let _ = commit()`, `_ = commit()`, `drop(commit())` or `commit().ok()`, also from another workspace crate. | `opaque-library-error` and `discarded-effect-result` report each case; binary targets, test code, and handled results are exempt. |
 | An `async fn` directly calls `std::fs::read_to_string` or `std::thread::sleep` (outside `spawn_blocking`), or a configured `call_path_policies` source reaches a target through resolved calls. | `blocking-in-async` and `forbidden-call-path` report the call site and path; calls inside `spawn_blocking` and unlinked functions are exempt. |
 | A trait declares 10 or more required methods; another trait has fewer required methods or default methods. | `kitchen-sink-trait` flags only the oversized trait with its method counts and names. |
 | A `tests/` integration test or inline `#[cfg(test)]` module calls `std::env::set_var`, uses `"/tmp/..."`, declares a mutable `static`, or uses bare `#[ignore]`. | `test-isolation-hazard` flags each hazard; `#[ignore = "reason"]` and isolated tests are exempt. |
@@ -32,15 +33,12 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces 
 | `boundary-type-leakage` | `error` | Public signatures and fields in `[[type_boundary_policies]]` |
 | `ambient-global-state` | `advisory` | Non-test library code outside `review.ambient_allowed_modules` |
 | `invariant-bypass-pub-fields` | `advisory` | Public structs with both `pub` fields and fallible constructors/validators |
-| `overbroad-pub-visibility` | `advisory` | `pub` items in `bin` targets or `review.internal_modules` |
 | `wildcard-reexport` | `advisory` | Non-test, non-prelude `pub use ...::*` items |
 | `facade-boundary-bypass` | `error` | External imports bypassing `[[facade_policies]]` |
 | `non-additive-feature` | `advisory` | Negated feature guards and mutually exclusive `compile_error!` feature guards |
-| `workspace-dependency-drift` | `advisory` | Workspace dependency version/`default-features`/`workspace = true` drift and undeclared `cfg(feature = ...)` |
+| `workspace-dependency-drift` | `advisory` | Workspace dependency version/`default-features`/`workspace = true` drift |
 | `opaque-library-error` | `advisory` | Public library functions returning `anyhow::Result` or `Box<dyn Error>` |
-| `library-panic-surface` | `advisory` | Non-test library functions with an avoidable panic; stated invariants and other cases in Spec 0005 are exempt |
 | `discarded-effect-result` | `advisory` | Configured `[[effect_result_policies]]` calls discarded via `let _ =`, `_ =`, `drop(..)` or `.ok()` |
-| `unsafe-outside-allowed-modules` | `advisory` | Non-test `unsafe` blocks/items outside `review.unsafe_allowed_modules` or missing adjacent `// SAFETY:` |
 | `blocking-in-async` | `advisory` | Blocking stdlib calls inside `async fn` / `async {}` outside `spawn_blocking` |
 | `forbidden-call-path` | `advisory` | Configured `[[call_path_policies]]` shortest static call paths |
 | `kitchen-sink-trait` | `advisory` | Traits with at least `review.kitchen_sink_trait_methods` (default 10) required methods |
@@ -51,8 +49,6 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces 
 ```toml
 [review]
 ambient_allowed_modules = ["shop::bootstrap"]
-internal_modules = ["shop::internal"]
-unsafe_allowed_modules = ["shop::ffi"]
 allowed_macros = ["bitflags", "delegate_iterator"]
 module_hub_fan_in = 4
 module_hub_fan_out = 4

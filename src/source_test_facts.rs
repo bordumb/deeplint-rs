@@ -1,8 +1,6 @@
 use crate::model::WeakTestFact;
 use crate::source_facts::{self as facts, FactContext};
-use crate::source_test_helpers::{
-    self as helpers, TestHelperIndex, count_stream_idents, used_nested_fns,
-};
+use crate::source_test_helpers::{self as helpers, TestHelperIndex, used_nested_fns};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,7 +319,7 @@ fn inspect_test_fn(
         );
         index.defer(fact, helpers::call_refs(ctx.module, None, &func.block));
     }
-    collect_weak_assert_macros(ctx, &owner, &fn_name, &func.block, out);
+    collect_self_comparisons(ctx, &owner, &fn_name, &func.block, out);
 }
 
 fn push_fact(
@@ -490,19 +488,24 @@ fn is_verifying_fn_name(name: &str) -> bool {
         || name.starts_with("must_")
 }
 
-fn collect_weak_assert_macros(
+/// Clippy reports these comparisons in ordinary code, but skips tests.
+fn collect_self_comparisons(
     ctx: &FactContext<'_>,
     owner: &str,
     fn_name: &str,
     block: &syn::Block,
     out: &mut Vec<WeakTestFact>,
 ) {
+    if is_reflexivity_test_name(fn_name) {
+        return;
+    }
     let mut collector = MacroCollector::default();
     collector.visit_block(block);
-    let usage = collect_ident_usage(block, &collector.macros);
-    let allow_reflexive = is_reflexivity_test_name(fn_name);
     for mac in collector.macros {
-        inspect_assert_macro(ctx, owner, mac, &usage, allow_reflexive, out);
+        if let Some(detail) = self_comparison(mac) {
+            let kind = "tautological-assertion";
+            push_fact(ctx, owner, kind, detail, mac.span(), out);
+        }
     }
 }
 
@@ -519,160 +522,26 @@ impl<'ast> Visit<'ast> for MacroCollector<'ast> {
     }
 }
 
-#[derive(Default)]
-struct IdentUsage {
-    total_tokens: BTreeMap<String, usize>,
-    defs_and_assigns: BTreeMap<String, usize>,
-    opaque_err_checks: BTreeMap<String, usize>,
-}
-
-fn collect_ident_usage(block: &syn::Block, macros: &[&syn::Macro]) -> IdentUsage {
-    let mut usage = IdentUsage::default();
-    count_stream_idents(block.to_token_stream(), &mut usage.total_tokens);
-    let mut defs = DefAssignCounter {
-        counts: &mut usage.defs_and_assigns,
-    };
-    defs.visit_block(block);
-    for mac in macros {
-        if let Some((_, Some(ident))) = opaque_is_err_target(mac) {
-            *usage.opaque_err_checks.entry(ident).or_default() += 1;
-        }
-    }
-    usage
-}
-
-struct DefAssignCounter<'a> {
-    counts: &'a mut BTreeMap<String, usize>,
-}
-
-impl<'ast> Visit<'ast> for DefAssignCounter<'_> {
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
-    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-        *self.counts.entry(node.ident.to_string()).or_default() += 1;
-        syn::visit::visit_pat_ident(self, node);
-    }
-    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-        if let Some(ident) = single_path_ident(&node.left) {
-            *self.counts.entry(ident).or_default() += 1;
-        }
-        syn::visit::visit_expr_assign(self, node);
-    }
-}
-
-fn inspect_assert_macro(
-    ctx: &FactContext<'_>,
-    owner: &str,
-    mac: &syn::Macro,
-    usage: &IdentUsage,
-    allow_reflexive: bool,
-    out: &mut Vec<WeakTestFact>,
-) {
-    if let Some((detail, local_ident)) = opaque_is_err_target(mac) {
-        let uninspected = local_ident.is_none_or(|ident| is_uninspected_err_binding(&ident, usage));
-        if uninspected {
-            push_fact(
-                ctx,
-                owner,
-                "opaque-error-assertion",
-                detail,
-                mac.span(),
-                out,
-            );
-            return;
-        }
-    }
-    if let Some(detail) = tautological_assert_detail(mac, allow_reflexive) {
-        push_fact(
-            ctx,
-            owner,
-            "tautological-assertion",
-            detail,
-            mac.span(),
-            out,
-        );
-    }
-}
-
-fn is_uninspected_err_binding(ident: &str, usage: &IdentUsage) -> bool {
-    let total = usage.total_tokens.get(ident).copied().unwrap_or(0);
-    let defs = usage.defs_and_assigns.get(ident).copied().unwrap_or(0);
-    let checks = usage.opaque_err_checks.get(ident).copied().unwrap_or(0);
-    total <= defs + checks
-}
-
-fn opaque_is_err_target(mac: &syn::Macro) -> Option<(String, Option<String>)> {
-    let name = mac.path.segments.last()?.ident.to_string();
-    let args = facts::macro_exprs(mac)?;
-    let cond = match name.as_str() {
-        "assert" | "debug_assert" => args.first()?,
-        "assert_eq" | "debug_assert_eq" if args.len() >= 2 => {
-            if is_bool_lit(&args[1], true) {
-                &args[0]
-            } else if is_bool_lit(&args[0], true) {
-                &args[1]
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    let receiver = extract_is_err_receiver(peel_expr(cond))?;
-    let detail = compact_tokens(cond);
-    Some((detail, single_path_ident(peel_ref(receiver))))
-}
-
-fn extract_is_err_receiver(expr: &syn::Expr) -> Option<&syn::Expr> {
-    match expr {
-        syn::Expr::MethodCall(call) if call.method == "is_err" && call.args.is_empty() => {
-            Some(peel_expr(&call.receiver))
-        }
-        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
-            let syn::Expr::MethodCall(call) = peel_expr(&u.expr) else {
-                return None;
-            };
-            (call.method == "is_ok" && call.args.is_empty()).then(|| peel_expr(&call.receiver))
-        }
-        _ => None,
-    }
-}
-
-fn tautological_assert_detail(mac: &syn::Macro, allow_reflexive: bool) -> Option<String> {
+/// A comparison whose two sides are the same expression.
+fn self_comparison(mac: &syn::Macro) -> Option<String> {
     let name = mac.path.segments.last()?.ident.to_string();
     let args = facts::macro_exprs(mac)?;
     match name.as_str() {
-        "assert" | "debug_assert" => tautological_cond(peel_expr(args.first()?), allow_reflexive),
-        "assert_eq" | "debug_assert_eq" if !allow_reflexive && args.len() >= 2 => {
-            same_pure_expr(&args[0], &args[1]).then(|| {
-                format!(
-                    "{name}!({}, {})",
-                    compact_tokens(&args[0]),
-                    compact_tokens(&args[1])
-                )
-            })
+        "assert" | "debug_assert" => {
+            let syn::Expr::Binary(bin) = peel_expr(args.first()?) else {
+                return None;
+            };
+            let is_same =
+                matches!(bin.op, syn::BinOp::Eq(_)) && same_pure_expr(&bin.left, &bin.right);
+            is_same.then(|| format!("assert!({})", compact_tokens(bin)))
         }
+        "assert_eq" | "debug_assert_eq" if args.len() >= 2 => same_pure_expr(&args[0], &args[1])
+            .then(|| {
+                let (left, right) = (compact_tokens(&args[0]), compact_tokens(&args[1]));
+                format!("{name}!({left}, {right})")
+            }),
         _ => None,
     }
-}
-
-fn tautological_cond(cond: &syn::Expr, allow_reflexive: bool) -> Option<String> {
-    if is_bool_lit(cond, true) || is_negated_false(cond) {
-        return Some(format!("assert!({})", compact_tokens(cond)));
-    }
-    let syn::Expr::Binary(bin) = cond else {
-        return None;
-    };
-    if matches!(bin.op, syn::BinOp::Eq(_))
-        && !allow_reflexive
-        && same_pure_expr(&bin.left, &bin.right)
-    {
-        return Some(format!("assert!({})", compact_tokens(cond)));
-    }
-    let unsigned_ge_zero =
-        (matches!(bin.op, syn::BinOp::Ge(_)) && is_len_expr(&bin.left) && is_zero_lit(&bin.right))
-            || (matches!(bin.op, syn::BinOp::Le(_))
-                && is_zero_lit(&bin.left)
-                && is_len_expr(&bin.right));
-    unsigned_ge_zero.then(|| format!("assert!({})", compact_tokens(cond)))
 }
 
 fn same_pure_expr(left: &syn::Expr, right: &syn::Expr) -> bool {
@@ -699,34 +568,6 @@ fn is_effect_free_expr(expr: &syn::Expr) -> bool {
     }
 }
 
-fn is_len_expr(expr: &syn::Expr) -> bool {
-    matches!(
-        peel_expr(expr),
-        syn::Expr::MethodCall(call) if call.method == "len" && call.args.is_empty()
-    )
-}
-
-fn is_zero_lit(expr: &syn::Expr) -> bool {
-    matches!(
-        peel_expr(expr),
-        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. }) if i.base10_digits() == "0"
-    )
-}
-
-fn is_bool_lit(expr: &syn::Expr, expected: bool) -> bool {
-    matches!(
-        peel_expr(expr),
-        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(b), .. }) if b.value == expected
-    )
-}
-
-fn is_negated_false(expr: &syn::Expr) -> bool {
-    matches!(
-        peel_expr(expr),
-        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) && is_bool_lit(&u.expr, false)
-    )
-}
-
 fn is_reflexivity_test_name(fn_name: &str) -> bool {
     let lower = fn_name.to_ascii_lowercase();
     lower.contains("reflex")
@@ -743,24 +584,6 @@ fn peel_expr(mut expr: &syn::Expr) -> &syn::Expr {
             _ => return expr,
         }
     }
-}
-
-fn peel_ref(mut expr: &syn::Expr) -> &syn::Expr {
-    loop {
-        match peel_expr(expr) {
-            syn::Expr::Reference(r) => expr = &r.expr,
-            other => return other,
-        }
-    }
-}
-
-fn single_path_ident(expr: &syn::Expr) -> Option<String> {
-    let syn::Expr::Path(p) = peel_expr(expr) else {
-        return None;
-    };
-    (p.qself.is_none() && p.path.segments.len() == 1)
-        .then(|| p.path.segments.first().map(|s| s.ident.to_string()))
-        .flatten()
 }
 
 fn compact_tokens(tokens: &impl ToTokens) -> String {

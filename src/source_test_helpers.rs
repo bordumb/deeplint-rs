@@ -424,7 +424,7 @@ fn split_nested_fns<'a>(
     }
 }
 
-pub(crate) fn count_stream_idents(stream: TokenStream, counts: &mut BTreeMap<String, usize>) {
+fn count_stream_idents(stream: TokenStream, counts: &mut BTreeMap<String, usize>) {
     for token in stream {
         match token {
             TokenTree::Ident(ident) => {

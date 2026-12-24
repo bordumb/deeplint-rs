@@ -20,7 +20,7 @@ fn project(source: &str, config: &str) -> TempDir {
 fn run(root: &Path) -> (i32, Vec<Value>) {
     let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
         .current_dir(root)
-        .args(["check", "--format", "ndjson"])
+        .args(["check", "--all", "--format", "ndjson"])
         .output()
         .expect("run binary");
     let records = String::from_utf8(output.stdout)
@@ -284,11 +284,7 @@ fn visibility_wildcard_and_facade_hygiene_rules() {
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
-    fs::write(
-        dir.path().join("src/main.rs"),
-        "pub fn leaked_in_bin() {}\nfn main() { leaked_in_bin(); }\n",
-    )
-    .unwrap();
+    fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(
         dir.path().join("src/lib.rs"),
         r#"
@@ -319,9 +315,6 @@ pub mod prelude {
     .unwrap();
     let (exit, records) = run(dir.path());
     assert_eq!(exit, 1);
-    let overbroad = findings(&records, "overbroad-pub-visibility");
-    assert_eq!(overbroad.len(), 1);
-    assert_eq!(overbroad[0]["evidence"]["owner"], "app::leaked_in_bin");
     let wildcards = findings(&records, "wildcard-reexport");
     assert_eq!(wildcards.len(), 1);
     assert_eq!(wildcards[0]["evidence"]["from_module"], "app::api");
@@ -332,15 +325,13 @@ pub mod prelude {
 }
 
 #[test]
-fn non_additive_features_and_workspace_drift() {
+fn non_additive_features_are_reported() {
     let fixture = project(
         r#"
 #[cfg(not(feature = "extra"))]
 pub fn fallback() {}
 #[cfg(all(feature = "alpha", feature = "beta"))]
 compile_error!("mutually exclusive");
-#[cfg(feature = "undeclared_flag")]
-pub fn ghost() {}
 #[cfg(feature = "extra")]
 pub fn additive() {}
 "#,
@@ -360,10 +351,6 @@ pub fn additive() {}
             .iter()
             .any(|h| h["evidence"]["kind"] == "mutually-exclusive-features")
     );
-    let drift = findings(&records, "workspace-dependency-drift");
-    assert_eq!(drift.len(), 1);
-    assert_eq!(drift[0]["evidence"]["kind"], "undeclared-feature");
-    assert_eq!(drift[0]["evidence"]["feature"], "undeclared_flag");
 }
 
 #[test]
@@ -412,7 +399,7 @@ fn workspace_manifest_dependency_drift_detects_bypass_and_conflict() {
 }
 
 #[test]
-fn opaque_errors_panic_surface_and_discarded_effects() {
+fn opaque_errors_and_discarded_effects() {
     let fixture = project(
         r#"
 pub mod storage {
@@ -420,7 +407,6 @@ pub mod storage {
 }
 pub fn bad_anyhow() -> anyhow::Result<()> { Ok(()) }
 pub fn bad_boxed() -> Result<(), Box<dyn std::error::Error>> { Ok(()) }
-pub fn panicky(x: Option<u8>) -> u8 { x.unwrap() }
 pub fn drops_commit() {
     let _ = crate::storage::commit();
     crate::storage::commit().ok();
@@ -435,54 +421,12 @@ pub fn handles_commit() -> Result<(), &'static str> {
     assert_eq!(exit, 0);
     let opaque = findings(&records, "opaque-library-error");
     assert_eq!(opaque.len(), 2);
-    let panics = findings(&records, "library-panic-surface");
-    assert_eq!(panics.len(), 1);
-    assert_eq!(panics[0]["evidence"]["owner"], "fixture::panicky");
     let discarded = findings(&records, "discarded-effect-result");
     assert_eq!(discarded.len(), 2);
     assert!(
         discarded
             .iter()
             .all(|h| h["evidence"]["owner"] == "fixture::drops_commit")
-    );
-}
-
-#[test]
-fn unsafe_containment_checks_module_and_safety_comment() {
-    let fixture = project(
-        r#"
-pub mod ffi {
-    pub fn safe_wrapped(p: *const u8) -> u8 {
-        // SAFETY: caller guarantees valid pointer
-        unsafe { *p }
-    }
-    pub fn missing_comment(p: *const u8) -> u8 {
-        unsafe { *p }
-    }
-}
-pub mod domain {
-    pub fn disallowed(p: *const u8) -> u8 {
-        // SAFETY: even with comment, wrong module
-        unsafe { *p }
-    }
-}
-"#,
-        "[review]\nunsafe_allowed_modules = [\"fixture::ffi\"]\n",
-    );
-    let (exit, records) = run(fixture.path());
-    assert_eq!(exit, 0);
-    let hits = findings(&records, "unsafe-outside-allowed-modules");
-    assert_eq!(hits.len(), 2);
-    assert!(hits.iter().any(
-        |h| h["evidence"]["owner"] == "fixture::ffi::missing_comment"
-            && h["evidence"]["has_safety_comment"] == false
-            && h["evidence"]["outside_allowed_modules"] == false
-    ));
-    assert!(
-        hits.iter()
-            .any(|h| h["evidence"]["owner"] == "fixture::domain::disallowed"
-                && h["evidence"]["has_safety_comment"] == true
-                && h["evidence"]["outside_allowed_modules"] == true)
     );
 }
 
@@ -573,12 +517,8 @@ mod tests {
     let (exit, records) = run(fixture.path());
     assert_eq!(exit, 0);
     let hazards = findings(&records, "test-isolation-hazard");
-    assert_eq!(hazards.len(), 4);
-    assert!(
-        hazards
-            .iter()
-            .any(|h| h["evidence"]["hazard_kind"] == "unexplained-ignore")
-    );
+    // Clippy reports an `#[ignore]` without a reason.
+    assert_eq!(hazards.len(), 3);
     assert!(
         hazards
             .iter()
@@ -604,15 +544,12 @@ fn explain_supports_every_new_rule() {
         "boundary-type-leakage",
         "ambient-global-state",
         "invariant-bypass-pub-fields",
-        "overbroad-pub-visibility",
         "wildcard-reexport",
         "facade-boundary-bypass",
         "non-additive-feature",
         "workspace-dependency-drift",
         "opaque-library-error",
-        "library-panic-surface",
         "discarded-effect-result",
-        "unsafe-outside-allowed-modules",
         "blocking-in-async",
         "forbidden-call-path",
         "kitchen-sink-trait",
@@ -631,7 +568,7 @@ fn explain_supports_every_new_rule() {
 fn write_ndjson_report(dir: &Path, name: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
         .current_dir(dir)
-        .args(["check", "--format", "ndjson"])
+        .args(["check", "--all", "--format", "ndjson"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -673,14 +610,13 @@ fn end_to_end_check_and_compare_across_checkouts_is_stable() {
 }
 
 #[test]
-fn review_edge_cases_opaque_blocking_internal_facade_and_integration_test() {
+fn review_edge_cases_opaque_blocking_and_integration_test() {
     let dir = project(
         r#"
 use anyhow::Result;
 pub struct MyError;
 pub fn imported_anyhow() -> Result<()> { Ok(()) }
 pub fn safe_display_box() -> std::result::Result<Box<dyn std::fmt::Display>, MyError> { Err(MyError) }
-pub mod internal { pub fn secret() {} }
 pub mod sub {
     pub fn handle_async_block() {
         let _ = async { let _ = std::fs::read_to_string("a"); };
@@ -694,7 +630,7 @@ pub mod sub {
     impl Coord { pub fn checked_add(&self, dx: i32) -> Option<Self> { Some(Self { x: self.x + dx }) } }
 }
 "#,
-        "[review]\ninternal_modules = [\"fixture::internal\"]\n",
+        "",
     );
     fs::create_dir_all(dir.path().join("tests")).unwrap();
     fs::write(
@@ -707,12 +643,6 @@ pub mod sub {
     let opaque = findings(&records, "opaque-library-error");
     assert_eq!(opaque.len(), 1);
     assert_eq!(opaque[0]["evidence"]["owner"], "fixture::imported_anyhow");
-    let overbroad = findings(&records, "overbroad-pub-visibility");
-    assert_eq!(overbroad.len(), 1);
-    assert_eq!(
-        overbroad[0]["evidence"]["owner"],
-        "fixture::internal::secret"
-    );
     let blocking = findings(&records, "blocking-in-async");
     assert_eq!(blocking.len(), 1);
     assert_eq!(
@@ -729,7 +659,7 @@ pub mod sub {
 }
 
 #[test]
-fn field_test_regressions_reexport_loop_kleene_cfg_and_safety_docs() {
+fn field_test_regressions_reexport_loop_and_kleene_cfg() {
     let fixture = project(
         r#"
 mod serve { pub fn serve() {} }
@@ -741,18 +671,6 @@ pub fn kleene_ok() {}
 pub fn nostd_ok() {}
 #[cfg(not(feature = "extra"))]
 macro_rules! noop_log { ($($t:tt)*) => {}; }
-/// # Safety
-/// Caller upholds invariants.
-pub unsafe fn doc_safety_ok() {}
-pub fn multi_line_safety_ok(p: *const u8) -> u8 {
-    // Safety:
-    // line 1
-    // line 2
-    // line 3
-    // line 4
-    // line 5
-    unsafe { *p }
-}
 pub mod sealed { pub trait Sealed {} }
 pub trait Ext: sealed::Sealed {
     fn m1(&self); fn m2(&self); fn m3(&self); fn m4(&self); fn m5(&self);
@@ -772,7 +690,6 @@ impl Owner {
     );
     let (exit, records) = run(fixture.path());
     assert_eq!(exit, 0);
-    assert!(findings(&records, "unsafe-outside-allowed-modules").is_empty());
     assert!(findings(&records, "non-additive-feature").is_empty());
     assert!(findings(&records, "kitchen-sink-trait").is_empty());
     assert!(findings(&records, "invariant-bypass-pub-fields").is_empty());
@@ -798,19 +715,19 @@ macro_rules! if_wasm {
 }
 if_native! {
     pub mod active_mod {
-        pub fn panicky(x: Option<u8>) -> u8 { x.unwrap() }
+        pub fn defaulted(x: &str) -> u8 { x.parse().unwrap_or(0) }
     }
 }
 if_wasm! {
     pub mod inactive_mod {
-        pub fn skipped(x: Option<u8>) -> u8 { x.unwrap() }
+        pub fn skipped(x: &str) -> u8 { x.parse().unwrap_or(0) }
     }
 }
 cfg_if::cfg_if! {
     if #[cfg(target_arch = "wasm32")] {
-        pub fn wasm_branch(x: Option<u8>) -> u8 { x.unwrap() }
+        pub fn wasm_branch(x: &str) -> u8 { x.parse().unwrap_or(0) }
     } else {
-        pub fn native_branch(x: Option<u8>) -> u8 { x.unwrap() }
+        pub fn native_branch(x: &str) -> u8 { x.parse().unwrap_or(0) }
     }
 }
 "#,
@@ -818,15 +735,15 @@ cfg_if::cfg_if! {
     );
     let (exit, records) = run(fixture.path());
     assert_eq!(exit, 0);
-    let panics = findings(&records, "library-panic-surface");
-    assert_eq!(panics.len(), 2);
+    let fallbacks = findings(&records, "silent-fallback");
+    assert_eq!(fallbacks.len(), 2);
     assert!(
-        panics
+        fallbacks
             .iter()
-            .any(|h| h["evidence"]["owner"] == "fixture::active_mod::panicky")
+            .any(|h| h["evidence"]["owner"] == "fixture::active_mod::defaulted")
     );
     assert!(
-        panics
+        fallbacks
             .iter()
             .any(|h| h["evidence"]["owner"] == "fixture::native_branch")
     );
@@ -900,36 +817,6 @@ mod api {
     let (exit, records) = run(fixture.path());
     assert_eq!(exit, 0);
     assert!(findings(&records, "module-use-cycle").is_empty());
-}
-
-#[test]
-fn index_trait_impls_are_exempt_from_library_panic_surface() {
-    let fixture = project(
-        r#"
-use std::ops::{Index, IndexMut};
-pub struct Table(Vec<u8>);
-impl Index<usize> for Table {
-    type Output = u8;
-    fn index(&self, idx: usize) -> &Self::Output {
-        self.0.get(idx).expect("index out of bounds")
-    }
-}
-impl IndexMut<usize> for Table {
-    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
-        self.0.get_mut(idx).expect("index out of bounds")
-    }
-}
-impl Table {
-    pub fn first(&self) -> u8 { *self.0.first().unwrap() }
-}
-"#,
-        "",
-    );
-    let (exit, records) = run(fixture.path());
-    assert_eq!(exit, 0);
-    let panics = findings(&records, "library-panic-surface");
-    assert_eq!(panics.len(), 1);
-    assert_eq!(panics[0]["evidence"]["owner"], "fixture::Table::first");
 }
 
 #[test]

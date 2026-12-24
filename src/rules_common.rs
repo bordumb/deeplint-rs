@@ -24,6 +24,21 @@ pub(crate) fn emit(
     rule: &'static str,
     site: &Site,
     message: String,
+    evidence: Value,
+) {
+    emit_weighted(out, config, context, rule, site, message, 0, evidence);
+}
+
+/// Like `emit`. Among findings of one rule, a larger `weight` is listed first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_weighted(
+    out: &mut Vec<Finding>,
+    config: &Config,
+    context: &Context,
+    rule: &'static str,
+    site: &Site,
+    message: String,
+    weight: usize,
     mut evidence: Value,
 ) {
     let severity = config.severity(rule);
@@ -41,7 +56,16 @@ pub(crate) fn emit(
         column: site.column,
         message,
         evidence,
+        weight,
     });
+}
+
+/// Examples and benchmarks repeat code on purpose, so each can be read alone. Cargo's folder
+/// names count only outside `src`.
+pub(crate) fn is_example(path: &str) -> bool {
+    path.split('/')
+        .take_while(|part| *part != "src")
+        .any(|part| matches!(part, "examples" | "benches"))
 }
 
 pub(crate) fn prefix(prefix: &str, name: &str, separator: &str) -> bool {

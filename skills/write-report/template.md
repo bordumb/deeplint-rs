@@ -62,12 +62,12 @@ Put the theme with the most important problem first. Then number the problems 1,
 | --- | --- | --- |
 | Correct results | Does it do what it promises, in the code and in the documentation? | No rule. Only for problems found by reading. |
 | Boundaries and IO | Does each part stay in its place? | `sans-io-boundary`, `restricted-use`, `forbidden-crate-dependency`, `forbidden-transitive-crate-dependency`, `forbidden-module-use`, `facade-boundary-bypass`, `boundary-type-leakage`, `forbidden-call-path` |
-| Structure | Can one part change without the rest? | `module-use-cycle`, `module-coupling-hub`, `overbroad-pub-visibility`, `wildcard-reexport` |
-| Responsibilities | Does each piece do one job? | `long-function`, `deep-nesting`, `kitchen-sink-trait`, `pass-through-wrapper` |
+| Structure | Can one part change without the rest? | `module-use-cycle`, `module-coupling-hub`, `wildcard-reexport` |
+| Responsibilities | Does each piece do one job? | `kitchen-sink-trait`, `pass-through-wrapper` |
 | Repeated code | Is each decision made in one place? | `function-similarity`, `micro-helper-duplication` |
-| Failures | Do errors reach someone who can act? | `library-panic-surface`, `silent-fallback`, `opaque-library-error`, `error-string-erasure`, `discarded-effect-result`, `committed-outcome-erasure` |
-| Types and state | Can the code hold a state that makes no sense? | `boolean-state-machine`, `stringly-lifecycle`, `invariant-bypass-pub-fields`, `wildcard-internal-enum-match`, `ambient-global-state` |
-| Safety and concurrency | Is the dangerous code explained and contained? | `unsafe-outside-allowed-modules`, `blocking-in-async` |
+| Failures | Do errors reach someone who can act? | `silent-fallback`, `opaque-library-error`, `error-string-erasure`, `discarded-effect-result`, `committed-outcome-erasure` |
+| Types and state | Can the code hold a state that makes no sense? | `stringly-lifecycle`, `invariant-bypass-pub-fields`, `ambient-global-state` |
+| Safety and concurrency | Is the dangerous code explained and contained? | `blocking-in-async` |
 | Growth | Does it stay fast as data grows? | `hot-path-collection-scan`, `request-history-scan-path` |
 | Tests | Would a test fail if the code broke? | `weak-test-assertion`, `test-isolation-hazard` |
 | Guardrails and build | Are the project's own checks switched on? | `disabled-guardrail`, `workspace-dependency-drift`, `non-additive-feature` |

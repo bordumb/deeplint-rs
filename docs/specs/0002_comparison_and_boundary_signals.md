@@ -1,5 +1,7 @@
 # Spec 0002 — Revision comparison and configured boundary signals
 
+Spec 0009 overrides the rule defaults and output order below, and lists the rules that were removed.
+
 This extends [0001](0001_initial_spec.md). All implementation is Rust. The new rules make review claims about declared source shape, not runtime behavior. `check` keeps its existing report schema and exit contract.
 
 ## Acceptance criteria
@@ -56,4 +58,4 @@ The Capgate field review exposed three limits that change the result. Treat them
 
 1. The configured history path resolver follows explicit module imports, aliases and literal glob imports, including a chain of module re-exports such as `use super::*` followed by `use epochs::*`. A glob alone never creates a graph edge; a call edge exists only when the written call resolves to exactly one selected function. Ambiguous names and external targets remain unlinked. Test that a request reaches a scanner through these imports while a same-named function in another module remains separate. Test both an unqualified imported call and its qualified spelling.
 2. Evaluate `#[cfg]` on each inherent and trait method before adding it or its nested facts to the inventory. A false condition excludes the method for that target; an undecidable condition produces a `cfg-unavailable` diagnostic and no finding from it. Test Linux-only methods under macOS and Linux target triples, plus a method with unknown cfg. Outer `impl` cfg continues to apply.
-3. `compare` emits a `comparison-size` record per `production` and `test` scope with each report's maximum and cumulative `line_count` across `long-function` findings. These are **flagged-function lines**; they do not measure all functions or unique source lines. Zero means no flagged function. Text reports show the same values. Test a large test split into several smaller flagged functions: count may rise while maximum falls, and cumulative flagged lines may rise or fall independently.
+3. Removed: `comparison-size` totals, which depended on `long-function`.

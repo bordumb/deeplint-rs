@@ -1,5 +1,7 @@
 # Spec 0005 — Hidden failures, avoidable panics, and reuse candidates
 
+Spec 0009 overrides the rule defaults and output order below, and lists the rules that were removed.
+
 These signals target two habits that leave code correct on the happy path but harder to live with: turning a failure into a normal-looking value, and rebuilding a function that already exists.
 
 ## Acceptance criteria
@@ -13,7 +15,6 @@ Exercise the installed binary against disposable workspaces and git repositories
 | An optional input is parsed inside `and_then`, so absent and malformed input end in the same default. | The site has `absent_and_malformed_merged: true`. |
 | The failure stays visible: it is returned as `None` or an error, used, logged, answers a yes/no probe, keeps the original input, uses a default the caller passed in, or falls back to a name such as `FALLBACK_ID` or `Unknown`. | No finding. |
 | A comment inside the expression or directly above it or its statement, or the function's summary doc, explains the failure. An unrelated comment, a `# Errors` section, or "returns an error when …" does not. | Explained sites are exempt; the others are reported. |
-| A library function calls `unwrap()`, `expect("failed to …")`, `partial_cmp().unwrap()`, `todo!()`, or panics on a read or on its own parameter. | `library-panic-surface` labels each site `unwrap`, `expect-restates-failure`, `float-ordering`, `runtime-input`, `panic!`, `todo!` or `unimplemented!`. |
 | `expect()` states an invariant, a lock is poisoned, the input is a literal, `write!` targets a local `String`, the panic is documented under `# Panics` (unfinished code is still reported), `expect` is given something other than text, or the function is a bare `#[test]`. | No finding. |
 | `deeplint-rs similar --base REF` runs after a function was rebuilt under another name, committed or not. | Up to three existing functions are ranked, with the calls, types, words and literals they share. |
 | A function was moved, reformatted or lightly edited. | It is not treated as new, even when a move comes with a light edit and the same name. A copy that leaves its original in place is new. |
@@ -24,7 +25,6 @@ Exercise the installed binary against disposable workspaces and git repositories
 | Rule | Default | Scope |
 | --- | --- | --- |
 | `silent-fallback` | `advisory` | Non-test functions, including binaries |
-| `library-panic-surface` | `advisory` | Non-test library functions |
 
 `silent-fallback` recognizes standard-library parsing and reading and common data formats. A workspace function that returns `Result` is not recognized, so its hidden failures are missed. So are `if let Ok(v) = …` without an `else`, and code inside macros whose arguments are not expressions. An `expect()` message is taken at its word: the linter cannot check that the invariant holds. The text behind a named constant is not looked up, so `expect(MESSAGE)` is never reported.
 

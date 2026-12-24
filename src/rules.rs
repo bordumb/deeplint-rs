@@ -1,10 +1,11 @@
 use crate::call_resolution::Program;
-use crate::config::Config;
-use crate::model::{Context, Finding, Function, Import, StructureSnapshot};
+use crate::config::{Config, rule_position};
+use crate::model::{Context, Finding, Function, Import, Severity, StructureSnapshot};
 use crate::rules_common::{
-    Edge, FunctionMap, ImportScopes, emit, is_exempt_similarity_pair, module_display,
-    module_target, nested_statements, normalized, normalized_bindings, own_statements, prefix,
-    renumbered, resolve_path, resolved_call, span_site, token_sequence, unique_functions,
+    Edge, FunctionMap, ImportScopes, emit, emit_weighted, is_example, is_exempt_similarity_pair,
+    module_display, module_target, nested_statements, normalized, normalized_bindings,
+    own_statements, prefix, renumbered, resolve_path, resolved_call, span_site, token_sequence,
+    unique_functions,
 };
 use crate::rules_extended;
 use crate::rules_guardrails::evaluate_guardrails;
@@ -14,6 +15,7 @@ use crate::source::Inventory;
 use proc_macro2::TokenTree;
 use quote::ToTokens;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -46,8 +48,16 @@ pub fn evaluate_with_structure(
     rules_extended::evaluate_extended(inv, &edges, config, context, &mut findings);
     let structure = rules_extended::build_structure_snapshot(inv, &edges);
     findings.sort_by(|a, b| {
-        (&a.path, a.line, a.column, a.rule, &a.message)
-            .cmp(&(&b.path, b.line, b.column, b.rule, &b.message))
+        let order = |finding: &Finding| {
+            let advisory = finding.severity != Severity::Error.as_str();
+            (
+                advisory,
+                rule_position(finding.rule),
+                Reverse(finding.weight),
+            )
+        };
+        (order(a), &a.path, a.line, a.column, &a.message)
+            .cmp(&(order(b), &b.path, b.line, b.column, &b.message))
             .then_with(|| a.evidence.to_string().cmp(&b.evidence.to_string()))
     });
     findings.dedup_by(|a, b| {
@@ -584,44 +594,10 @@ fn function_rules(
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
-    length_and_depth(f, config, context, out);
     error_string_rule(f, config, context, out);
     wrapper_rule(f, inv, config, context, out);
     hot_path_rules(f, config, context, out);
     outcome_rules(f, config, context, out);
-}
-
-fn length_and_depth(f: &Function, config: &Config, context: &Context, out: &mut Vec<Finding>) {
-    let lines = f.end_line.saturating_sub(f.site.line) + 1;
-    if lines >= 60 {
-        emit(
-            out,
-            config,
-            context,
-            "long-function",
-            &f.site,
-            format!(
-                "Review this {lines}-line function: can a caller-facing step be named and extracted? Keep it together if the sequence is easier to verify as one unit."
-            ),
-            json!({"owner":f.name,"start_line":f.site.line,"end_line":f.end_line,"line_count":lines}),
-        );
-    }
-    let mut depth = Depth::default();
-    depth.visit_block(&f.body);
-    if depth.max >= 4 {
-        emit(
-            out,
-            config,
-            context,
-            "deep-nesting",
-            &f.site,
-            format!(
-                "{} reaches control-flow depth {}. Investigate whether a decision can be named or returned early; retain the shape if the nested conditions express one auditable invariant.",
-                f.name, depth.max
-            ),
-            json!({"owner":f.name,"depth":depth.max,"constructs":depth.best}),
-        );
-    }
 }
 
 fn error_string_rule(f: &Function, config: &Config, context: &Context, out: &mut Vec<Finding>) {
@@ -1184,54 +1160,6 @@ impl<'ast> Visit<'ast> for CollectionScans<'_> {
     fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
 }
 
-#[derive(Default)]
-struct Depth {
-    current: Vec<&'static str>,
-    max: usize,
-    best: Vec<&'static str>,
-}
-impl Depth {
-    fn enter(&mut self, name: &'static str, block: &syn::Block) {
-        self.current.push(name);
-        if self.current.len() > self.max {
-            self.max = self.current.len();
-            self.best = self.current.clone();
-        }
-        syn::visit::visit_block(self, block);
-        self.current.pop();
-    }
-}
-impl<'ast> Visit<'ast> for Depth {
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
-    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        self.enter("if", &node.then_branch);
-        if let Some((_, other)) = &node.else_branch {
-            self.visit_expr(other);
-        }
-    }
-    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
-        self.enter("for", &node.body);
-    }
-    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.enter("while", &node.body);
-    }
-    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
-        self.enter("loop", &node.body);
-    }
-    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        self.current.push("match");
-        if self.current.len() > self.max {
-            self.max = self.current.len();
-            self.best = self.current.clone();
-        }
-        for arm in &node.arms {
-            self.visit_expr(&arm.body);
-        }
-        self.current.pop();
-    }
-    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
-}
-
 fn lifecycle(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
     for fact in inv.structs.iter().filter(|fact| fact.selected) {
         let Some(field) = &fact.status_field else {
@@ -1318,6 +1246,7 @@ fn similarity_candidates(inv: &Inventory) -> Vec<SimilarityCandidate<'_>> {
         .filter(|function| {
             function.selected
                 && !function.is_test
+                && !is_example(&function.site.path)
                 && nested_statements(function).len() >= SIMILARITY_STATEMENTS
         })
         .map(|function| (function, normalized(function)))
@@ -1396,7 +1325,7 @@ fn emit_similarity_matches(
         } else {
             &right.site
         };
-        emit(
+        emit_weighted(
             out,
             config,
             context,
@@ -1406,9 +1335,16 @@ fn emit_similarity_matches(
                 "{} and {} have similar bodies ({score:.2}). Compare their contracts and callers before sharing a business rule; keep them separate for distinct boundaries or independent verification.",
                 left.name, right.name
             ),
+            copied_lines(left, right),
             json!({"left":{"name":left.name,"path":left.site.path,"start_line":left.site.line,"end_line":left.end_line},"right":{"name":right.name,"path":right.site.path,"start_line":right.site.line,"end_line":right.end_line},"score":score,"matching_statements":matching_statements(left,right),"differing_literals":differing_literals(left,right),"differing_calls":differing_calls(left,right)}),
         );
     }
+}
+
+/// The length of the shorter function: how much code a reader could stop maintaining.
+fn copied_lines(left: &Function, right: &Function) -> usize {
+    let lines = |function: &Function| function.end_line.saturating_sub(function.site.line) + 1;
+    lines(left).min(lines(right))
 }
 
 fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {

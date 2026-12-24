@@ -1,4 +1,4 @@
-//! Rules about failures: ones that vanish into ordinary values, and panics.
+//! The rule about failures that vanish into ordinary values.
 
 use crate::config::Config;
 use crate::model::{Context, Finding, Function};
@@ -8,7 +8,6 @@ use crate::source_facts::macro_exprs;
 use proc_macro2::Span;
 use quote::ToTokens;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
@@ -18,7 +17,6 @@ pub(crate) fn evaluate_failures(
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
-    library_panic_surface(inv, config, context, out);
     silent_fallbacks(inv, config, context, out);
 }
 
@@ -129,11 +127,6 @@ fn operation_input(operation: &syn::Expr) -> Option<&syn::Expr> {
         syn::Expr::Call(call) => call.args.first().map(peel),
         _ => None,
     }
-}
-
-/// The variable an operation reads directly, as in `raw.parse()`.
-fn input_name(operation: &syn::Expr) -> Option<String> {
-    variable(operation_input(operation)?)
 }
 
 /// The variable behind the input: `raw` in `raw.trim().parse()` or `raw[0].parse()`.
@@ -715,238 +708,4 @@ impl<'ast> Visit<'ast> for Visible {
                 .iter()
                 .any(|word| lower.contains(word));
     }
-}
-
-// --- library-panic-surface -------------------------------------------------
-
-fn library_panic_surface(
-    inv: &Inventory,
-    config: &Config,
-    context: &Context,
-    out: &mut Vec<Finding>,
-) {
-    for f in inv
-        .functions
-        .iter()
-        .filter(|f| f.selected && f.is_library && !f.is_test && !f.is_index_impl)
-    {
-        let mut visitor = PanicCollector {
-            params: &f.params,
-            documented: f.doc.contains("# Panics"),
-            strings: BTreeSet::new(),
-            stated_invariants: 0,
-            sites: Vec::new(),
-        };
-        visitor.visit_block(&f.body);
-        let Some((_, first_span)) = visitor.sites.first() else {
-            continue;
-        };
-        let site = span_site(f, *first_span);
-        let details: Vec<Value> = visitor
-            .sites
-            .iter()
-            .map(|(kind, span)| {
-                let loc = span_site(f, *span);
-                json!({"kind":kind,"line":loc.line,"column":loc.column})
-            })
-            .collect();
-        emit(
-            out,
-            config,
-            context,
-            "library-panic-surface",
-            &site,
-            format!(
-                "{} has {} panic site(s) in library code. If this fires, whose bug is it? Return an error for bad input or a failed operation; for an internal invariant, use expect() and state why it holds.",
-                f.name,
-                visitor.sites.len()
-            ),
-            json!({"owner":f.name,"count":visitor.sites.len(),"stated_invariants":visitor.stated_invariants,"sites":details}),
-        );
-    }
-}
-
-struct PanicCollector<'a> {
-    params: &'a [String],
-    documented: bool,
-    /// Local variables that hold a `String`.
-    strings: BTreeSet<String>,
-    stated_invariants: usize,
-    sites: Vec<(&'static str, Span)>,
-}
-
-impl PanicCollector<'_> {
-    fn unwrap_kind(&self, receiver: &syn::Expr) -> Option<&'static str> {
-        if self.documented || self.cannot_fail(receiver) {
-            None
-        } else if runtime_operation(receiver).is_some() {
-            Some("runtime-input")
-        } else if is_partial_cmp(receiver) {
-            Some("float-ordering")
-        } else {
-            Some("unwrap")
-        }
-    }
-
-    fn expect_kind(&mut self, call: &syn::ExprMethodCall) -> Option<&'static str> {
-        // `Option::expect` takes text. A parser's own `expect(Token::Comma)`
-        // does not, and the text behind a constant is not known here.
-        let text = message_text(call.args.first()?)?;
-        if self.documented || self.cannot_fail(&call.receiver) {
-            None
-        } else if self.reads_or_parses_parameter(&call.receiver) {
-            Some("runtime-input")
-        } else if restates_failure(&text) {
-            Some("expect-restates-failure")
-        } else {
-            self.stated_invariants += 1;
-            None
-        }
-    }
-
-    fn cannot_fail(&self, receiver: &syn::Expr) -> bool {
-        is_poison_check(receiver) || is_constant_input(receiver) || self.writes_to_string(receiver)
-    }
-
-    /// `write!(text, …)` into a local `String` always succeeds.
-    fn writes_to_string(&self, receiver: &syn::Expr) -> bool {
-        let syn::Expr::Macro(node) = peel(receiver) else {
-            return false;
-        };
-        let name = node.mac.path.segments.last().map(|last| &last.ident);
-        name.is_some_and(|name| name == "write" || name == "writeln")
-            && macro_exprs(&node.mac)
-                .and_then(|arguments| arguments.first().and_then(variable))
-                .is_some_and(|target| self.strings.contains(&target))
-    }
-
-    /// Reading always depends on the environment. Parsing does when the text is
-    /// this function's own parameter; otherwise a stated invariant may hold.
-    fn reads_or_parses_parameter(&self, receiver: &syn::Expr) -> bool {
-        match runtime_operation(receiver) {
-            Some("read") => true,
-            Some(_) => input_name(receiver)
-                .is_some_and(|name| name != "self" && self.params.contains(&name)),
-            None => false,
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for PanicCollector<'_> {
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let kind = if node.method == "unwrap" && node.args.is_empty() {
-            self.unwrap_kind(&node.receiver)
-        } else if node.method == "expect" && node.args.len() == 1 {
-            self.expect_kind(node)
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            self.sites.push((kind, node.method.span()));
-        }
-        syn::visit::visit_expr_method_call(self, node);
-    }
-    fn visit_local(&mut self, node: &'ast syn::Local) {
-        if let syn::Pat::Ident(name) = &node.pat
-            && let Some(init) = &node.init
-            && creates_string(&init.expr)
-        {
-            self.strings.insert(name.ident.to_string());
-        }
-        syn::visit::visit_local(self, node);
-    }
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if let Some(last) = node.path.segments.last() {
-            let kind = match last.ident.to_string().as_str() {
-                "panic" if !self.documented => Some("panic!"),
-                "todo" => Some("todo!"),
-                "unimplemented" => Some("unimplemented!"),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                self.sites.push((kind, node.path.span()));
-            }
-        }
-        for argument in macro_exprs(node).into_iter().flatten() {
-            self.visit_expr(&argument);
-        }
-    }
-}
-
-/// These fail only when another thread panicked. `wait` takes the guard, which
-/// tells a condition variable from a child process.
-fn is_poison_check(expr: &syn::Expr) -> bool {
-    let syn::Expr::MethodCall(call) = peel(expr) else {
-        return false;
-    };
-    let name = call.method.to_string();
-    match call.args.len() {
-        0 => matches!(name.as_str(), "lock" | "read" | "write" | "join"),
-        _ => matches!(name.as_str(), "wait" | "wait_while" | "wait_timeout"),
-    }
-}
-
-fn creates_string(expr: &syn::Expr) -> bool {
-    match peel(expr) {
-        syn::Expr::Call(call) => call_path(call).is_some_and(|path| {
-            path.iter()
-                .rev()
-                .nth(1)
-                .is_some_and(|owner| owner == "String")
-        }),
-        syn::Expr::Macro(node) => node.mac.path.is_ident("format"),
-        _ => false,
-    }
-}
-
-/// Every input is a literal, so the first test run settles whether it works.
-fn is_constant_input(expr: &syn::Expr) -> bool {
-    match peel(expr) {
-        syn::Expr::Call(call) => !call.args.is_empty() && call.args.iter().all(is_literal),
-        syn::Expr::MethodCall(call) => {
-            is_literal(&call.receiver) && call.args.iter().all(is_literal)
-        }
-        _ => false,
-    }
-}
-
-fn is_partial_cmp(expr: &syn::Expr) -> bool {
-    matches!(peel(expr), syn::Expr::MethodCall(call) if call.method == "partial_cmp")
-}
-
-/// The words of an `expect` message written in place, including `&format!(…)`.
-fn message_text(expr: &syn::Expr) -> Option<String> {
-    match peel(expr) {
-        syn::Expr::Lit(literal) => match &literal.lit {
-            syn::Lit::Str(text) => Some(text.value()),
-            _ => None,
-        },
-        syn::Expr::Macro(node) if node.mac.path.is_ident("format") => {
-            macro_exprs(&node.mac)?.first().and_then(message_text)
-        }
-        _ => None,
-    }
-}
-
-/// "failed to build client" says that it broke, not why it cannot.
-fn restates_failure(message: &str) -> bool {
-    const OPENERS: &[&str] = &[
-        "fail",
-        "could not",
-        "couldn't",
-        "cannot",
-        "can't",
-        "unable",
-        "error",
-        "bad ",
-        "invalid",
-        "unexpected",
-    ];
-    // "cannot be empty: the constructor checks it" does say why.
-    const REASONS: &[&str] = &["because", "since ", "cannot be", "can't be", "cannot fail"];
-    let lower = message.trim().to_lowercase();
-    lower.is_empty()
-        || (OPENERS.iter().any(|opener| lower.starts_with(opener))
-            && !REASONS.iter().any(|reason| lower.contains(reason)))
 }

@@ -4,6 +4,7 @@ use deeplint_rs::source_guardrails::read_guardrails;
 use deeplint_rs::{compare, config, model, rules, similar, skills, source};
 use model::{Context, Diagnostic, StructureSnapshot};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -20,7 +21,7 @@ struct Cli {
 
 const START: &str = "\
 Where to start:
-  1. deeplint-rs check                     scan the workspace in this folder
+  1. deeplint-rs check                     scan the workspace in this folder, best findings first
   2. deeplint-rs skills triage-findings    decide which findings are worth fixing
   3. deeplint-rs skills configure-rules    make the project's own design rules part of the check
   4. deeplint-rs skills write-report       write a detailed report, only if the user wants one
@@ -35,6 +36,9 @@ enum Command {
         /// Files or folders to report on; the whole workspace by default
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// Also show the optional rules, whose findings rarely need a fix
+        #[arg(long)]
+        all: bool,
         /// ndjson has the evidence behind each finding
         #[arg(long, default_value = "text", value_parser = ["text", "ndjson"])]
         format: String,
@@ -95,6 +99,8 @@ struct Summary<'a> {
     errors: usize,
     advisories: usize,
     diagnostics: usize,
+    /// Findings of optional rules, which `--all` would show.
+    not_shown: &'a BTreeMap<&'static str, usize>,
     context: &'a Context,
     #[serde(skip_serializing_if = "Option::is_none")]
     structure: Option<&'a StructureSnapshot>,
@@ -110,7 +116,9 @@ fn main() {
             candidate,
             format,
             moves,
-        } => compare::run(&base, &candidate, &format, &moves),
+        } => compare::run(&base, &candidate, &format, &moves, |rule| {
+            (!config::is_rule(rule)).then(|| config::unknown_rule(rule))
+        }),
         Command::Similar {
             base,
             format,
@@ -118,6 +126,7 @@ fn main() {
         } => similar::run(&base, &format, limit),
         Command::Check {
             paths,
+            all,
             format,
             jobs,
             target,
@@ -125,6 +134,7 @@ fn main() {
             no_default_features,
         } => check(
             &paths,
+            all,
             &format,
             jobs,
             target,
@@ -135,22 +145,30 @@ fn main() {
     std::process::exit(exit);
 }
 
+/// A rule that is off by default still runs with `--all`.
+fn default_label(spec: &config::RuleSpec) -> &'static str {
+    match spec.default {
+        model::Severity::Off => "optional",
+        severity => severity.as_str(),
+    }
+}
+
 fn explain(rule: Option<&str>) -> i32 {
     let Some(rule) = rule else {
         println!("Read one with `deeplint-rs explain RULE`.\n");
         for spec in RULES {
-            let severity = spec.default.as_str();
+            let severity = default_label(spec);
             println!("{} ({severity})\n    {}", spec.id, spec.positive);
         }
         return 0;
     };
     let Some(spec) = RULES.iter().find(|entry| entry.id == rule) else {
-        eprintln!("unknown rule: {rule}. Run `deeplint-rs explain` to list the rules.");
+        eprintln!("{}.", config::unknown_rule(rule));
         return 2;
     };
     println!(
         "{rule}\nDefault: {}\nScope: {}\nRationale: {}\nPositive: {}\nCounterexample: {}\nImprovement: {}\nLimit: {}",
-        spec.default.as_str(),
+        default_label(spec),
         spec.scope,
         spec.rationale,
         spec.positive,
@@ -166,6 +184,7 @@ fn explain(rule: Option<&str>) -> i32 {
 
 fn check(
     paths: &[PathBuf],
+    all: bool,
     format: &str,
     jobs: usize,
     target: Option<String>,
@@ -177,10 +196,11 @@ fn check(
         Ok(ws) => ws,
         Err(d) => {
             diagnostics.push(d);
-            return print_report(format, &[], &diagnostics, &empty_context(), None);
+            return Report::failed(&diagnostics, &empty_context()).print(format);
         }
     };
-    let config = read_config(&root, &mut diagnostics);
+    let mut config = read_config(&root, &mut diagnostics);
+    config.run_optional_rules(all);
     let (mut context, requested_target) = analysis_context(
         &config,
         target,
@@ -195,7 +215,7 @@ fn check(
             format!("unknown target triple {}", context.target),
             None,
         ));
-        return print_report(format, &[], &diagnostics, &context, None);
+        return Report::failed(&diagnostics, &context).print(format);
     }
     let mut inventory = match scan_selected_workspace(
         &manifest,
@@ -209,7 +229,7 @@ fn check(
         Ok(inventory) => inventory,
         Err(d) => {
             diagnostics.push(d);
-            return print_report(format, &[], &diagnostics, &context, None);
+            return Report::failed(&diagnostics, &context).print(format);
         }
     };
     finalize_check(
@@ -244,7 +264,21 @@ fn finalize_check(
     validate_policy_symbols(config, inventory, diagnostics);
     diagnostics.append(&mut inventory.diagnostics);
     let (findings, structure) = rules::evaluate_with_structure(inventory, config, context);
-    print_report(format, &findings, diagnostics, context, Some(&structure))
+    let (hidden, shown): (Vec<_>, Vec<_>) = findings
+        .into_iter()
+        .partition(|finding| config.is_only_counted(finding.rule));
+    let mut not_shown = BTreeMap::new();
+    for finding in hidden {
+        *not_shown.entry(finding.rule).or_insert(0) += 1;
+    }
+    let report = Report {
+        findings: &shown,
+        diagnostics,
+        context,
+        structure: Some(&structure),
+        not_shown,
+    };
+    report.print(format)
 }
 
 fn read_config(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Config {
@@ -653,121 +687,101 @@ fn find_manifest(cwd: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     }
 }
 
-enum ReportRecord<'a> {
-    Finding(&'a model::Finding),
-    Diagnostic(&'a Diagnostic),
-}
-
-fn ordered_records<'a>(
+struct Report<'a> {
     findings: &'a [model::Finding],
     diagnostics: &'a [Diagnostic],
-) -> Vec<ReportRecord<'a>> {
-    let mut records: Vec<_> = findings
-        .iter()
-        .map(ReportRecord::Finding)
-        .chain(diagnostics.iter().map(ReportRecord::Diagnostic))
-        .collect();
-    records.sort_by_cached_key(|record| match record {
-        ReportRecord::Finding(finding) => (
-            false,
-            finding.path.clone(),
-            finding.line,
-            finding.column,
-            finding.rule.to_string(),
-            finding.message.clone(),
-        ),
-        ReportRecord::Diagnostic(diagnostic) => (
-            diagnostic.path.is_none(),
-            diagnostic.path.as_deref().unwrap_or("").to_string(),
-            diagnostic.line.unwrap_or(usize::MAX),
-            diagnostic.column.unwrap_or(usize::MAX),
-            diagnostic.code.clone(),
-            diagnostic.message.to_string(),
-        ),
-    });
-    records
+    context: &'a Context,
+    structure: Option<&'a StructureSnapshot>,
+    not_shown: BTreeMap<&'static str, usize>,
 }
 
-fn write_ndjson(records: &[ReportRecord<'_>], summary: &Summary<'_>) {
-    for record in records {
-        let json = match record {
-            ReportRecord::Finding(finding) => serde_json::to_string(finding),
-            ReportRecord::Diagnostic(diagnostic) => serde_json::to_string(diagnostic),
-        };
-        println!("{}", json.expect("report records are serializable"));
+impl<'a> Report<'a> {
+    fn failed(diagnostics: &'a [Diagnostic], context: &'a Context) -> Self {
+        Self {
+            findings: &[],
+            diagnostics,
+            context,
+            structure: None,
+            not_shown: BTreeMap::new(),
+        }
     }
+
+    /// Prints the findings in the order they came, best first, then what was not analyzed.
+    fn print(&self, format: &str) -> i32 {
+        let is_error = |finding: &&model::Finding| finding.severity == "error";
+        let errors = self.findings.iter().filter(is_error).count();
+        let mut diagnostics: Vec<_> = self.diagnostics.iter().collect();
+        diagnostics.sort_by_key(|d| {
+            let line = d.line.unwrap_or(usize::MAX);
+            (
+                d.path.is_none(),
+                &d.path,
+                line,
+                d.column,
+                &d.code,
+                &d.message,
+            )
+        });
+        let is_complete = diagnostics.is_empty();
+        let summary = Summary {
+            schema_version: 1,
+            record_type: "summary",
+            status: if is_complete { "complete" } else { "partial" },
+            errors,
+            advisories: self.findings.len() - errors,
+            diagnostics: diagnostics.len(),
+            not_shown: &self.not_shown,
+            context: self.context,
+            structure: self.structure,
+        };
+        if format == "ndjson" {
+            self.findings.iter().for_each(print_json);
+            diagnostics.into_iter().for_each(print_json);
+            print_json(&summary);
+        } else {
+            self.findings.iter().for_each(print_finding);
+            for diagnostic in diagnostics {
+                println!("{}: {}", diagnostic.code, diagnostic.message);
+            }
+            print_summary(&summary);
+        }
+        match (is_complete, errors) {
+            (false, _) => 2,
+            (true, 0) => 0,
+            (true, _) => 1,
+        }
+    }
+}
+
+fn print_json(record: &impl Serialize) {
+    let json = serde_json::to_string(record);
+    println!("{}", json.expect("report records are serializable"));
+}
+
+fn print_finding(finding: &model::Finding) {
     println!(
-        "{}",
-        serde_json::to_string(summary).expect("summary is serializable")
+        "{}:{}:{}: {} {}: {}",
+        finding.path, finding.line, finding.column, finding.severity, finding.rule, finding.message
     );
 }
 
-fn write_text(
-    records: &[ReportRecord<'_>],
-    status: &str,
-    errors: usize,
-    advisories: usize,
-    diagnostics: usize,
-) {
-    for record in records {
-        match record {
-            ReportRecord::Finding(finding) => println!(
-                "{}:{}:{}: {} {}: {}",
-                finding.path,
-                finding.line,
-                finding.column,
-                finding.severity,
-                finding.rule,
-                finding.message
-            ),
-            ReportRecord::Diagnostic(diagnostic) => {
-                println!("{}: {}", diagnostic.code, diagnostic.message);
-            }
-        }
+fn print_summary(summary: &Summary<'_>) {
+    println!(
+        "{}: {} errors, {} advisories, {} diagnostics",
+        summary.status, summary.errors, summary.advisories, summary.diagnostics
+    );
+    if summary.not_shown.is_empty() {
+        return;
     }
-    println!("{status}: {errors} errors, {advisories} advisories, {diagnostics} diagnostics");
-}
-
-fn print_report(
-    format: &str,
-    findings: &[model::Finding],
-    diagnostics: &[Diagnostic],
-    context: &Context,
-    structure: Option<&StructureSnapshot>,
-) -> i32 {
-    let errors = findings
+    let total: usize = summary.not_shown.values().sum();
+    let mut rules: Vec<_> = summary.not_shown.iter().collect();
+    rules.sort_by_key(|(rule, count)| (std::cmp::Reverse(**count), **rule));
+    let rules: Vec<_> = rules
         .iter()
-        .filter(|finding| finding.severity == "error")
-        .count();
-    let advisories = findings.len() - errors;
-    let status = if diagnostics.is_empty() {
-        "complete"
-    } else {
-        "partial"
-    };
-    let records = ordered_records(findings, diagnostics);
-    if format == "ndjson" {
-        write_ndjson(
-            &records,
-            &Summary {
-                schema_version: 1,
-                record_type: "summary",
-                status,
-                errors,
-                advisories,
-                diagnostics: diagnostics.len(),
-                context,
-                structure,
-            },
-        );
-    } else {
-        write_text(&records, status, errors, advisories, diagnostics.len());
-    }
-    if !diagnostics.is_empty() {
-        2
-    } else if errors > 0 {
-        1
-    } else {
-        0
-    }
+        .map(|(rule, n)| format!("{rule} {n}"))
+        .collect();
+    println!(
+        "not shown: {total} from optional rules ({}). They rarely need a fix; see them with --all.",
+        rules.join(", ")
+    );
 }

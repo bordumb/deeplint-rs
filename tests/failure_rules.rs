@@ -1,4 +1,4 @@
-//! Installed-binary contracts for rules about failures: hidden ones and panics.
+//! Installed-binary contracts for the rule about hidden failures.
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -267,80 +267,4 @@ fn bare_test() { let _: u8 = "x".parse().unwrap_or(0); }
 fn silent_fallback_leaves_visible_or_explained_failures_alone() {
     let records = scan(VISIBLE);
     assert_eq!(owners(&records, "silent-fallback"), BTreeSet::new());
-}
-
-const PANICS: &str = r##"
-pub struct Parser;
-pub enum Token { Comma }
-impl Parser {
-    fn expect(&mut self, _: Token) -> Result<(), String> { Ok(()) }
-    pub fn own_expect(&mut self) -> Result<(), String> { self.expect(Token::Comma) }
-}
-impl Parser {
-    fn accept(&mut self, _: char) -> Self { Parser }
-}
-pub struct Chars;
-impl Chars { fn expect(&self, _: char) -> u8 { 1 } }
-pub fn other_parser(p: &Chars) -> u8 { p.expect('(') }
-pub fn waits<'a>(c: &std::sync::Condvar, g: std::sync::MutexGuard<'a, u8>) -> u8 { *c.wait(g).unwrap() }
-pub fn cannot_be(x: Option<u8>) -> u8 { x.expect("cannot be empty: the constructor checks it") }
-const REASON: &str = "set by the constructor";
-pub fn named_reason(x: Option<u8>) -> u8 { x.expect(REASON) }
-pub fn string_write(n: u8) -> String { use std::fmt::Write; let mut out = String::new(); write!(out, "{n}").unwrap(); out }
-/// Reads digits.
-///
-/// # Panics
-///
-/// Panics when `raw` is not a number.
-pub fn documented_input(raw: &str) -> u8 { raw.parse().unwrap() }
-pub fn inside_macro(x: Option<u8>) -> String { format!("{}", x.unwrap()) }
-pub fn bare(x: Option<u8>) -> u8 { x.unwrap() }
-pub fn restates() -> u8 { build().expect("failed to build HTTP client") }
-fn build() -> Option<u8> { None }
-pub fn reads(path: &str) -> String { std::fs::read_to_string(path).expect("config is present") }
-pub fn parses_param(raw: &str) -> u8 { raw.parse().expect("caller passes digits") }
-pub fn floats(v: &mut [f64]) { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); }
-pub fn unfinished() { todo!() }
-pub fn invariant(v: &[u8]) -> u8 { *v.first().expect("callers check that v is nonempty") }
-pub fn poison(m: &std::sync::Mutex<u8>) -> u8 { *m.lock().unwrap() }
-pub fn literal() -> std::num::NonZeroU8 { std::num::NonZeroU8::new(5).unwrap() }
-pub fn validated(bytes: Validated) -> String {
-    let inner = bytes.0;
-    String::from_utf8(inner).expect("Validated holds UTF-8")
-}
-pub struct Validated(Vec<u8>);
-/// Divides.
-///
-/// # Panics
-///
-/// Panics when `b` is zero.
-pub fn documented(a: u8, b: u8) -> u8 { a.checked_div(b).unwrap() }
-#[test]
-fn bare_test() { None::<u8>.unwrap(); }
-"##;
-
-#[test]
-fn library_panics_separate_stated_invariants_from_avoidable_failures() {
-    let records = scan(PANICS);
-    assert_eq!(
-        owners(&records, "library-panic-surface"),
-        names(&[
-            "bare",
-            "inside_macro",
-            "restates",
-            "reads",
-            "parses_param",
-            "floats",
-            "unfinished"
-        ])
-    );
-    let kind = |owner: &str| {
-        finding(&records, "library-panic-surface", owner)["evidence"]["sites"][0]["kind"].clone()
-    };
-    assert_eq!(kind("bare"), "unwrap");
-    assert_eq!(kind("restates"), "expect-restates-failure");
-    assert_eq!(kind("reads"), "runtime-input");
-    assert_eq!(kind("parses_param"), "runtime-input");
-    assert_eq!(kind("floats"), "float-ordering");
-    assert_eq!(kind("unfinished"), "todo!");
 }

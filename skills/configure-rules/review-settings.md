@@ -1,6 +1,6 @@
 ---
 description: Fix a partial scan, choose build features, change limits, ignore files, and adopt deeplint-rs on an older codebase.
-rules: unsafe-outside-allowed-modules, ambient-global-state, overbroad-pub-visibility, module-coupling-hub, kitchen-sink-trait, boolean-state-machine, wildcard-internal-enum-match, function-similarity, micro-helper-duplication
+rules: ambient-global-state, module-coupling-hub, kitchen-sink-trait, function-similarity, micro-helper-duplication
 ---
 
 # Limits, ignores and partial scans
@@ -29,28 +29,26 @@ default_features = true
 
 ## Severity and ignored files
 
-Use `error`, `advisory` or `off` per rule. Prefer ignoring one rule for some files to turning it off everywhere. A pattern may contain one `*`:
+Use `error`, `advisory` or `off` per rule. Optional rules are off: their findings rarely need a fix, so `check` only counts them. See them once with `deeplint-rs check --all`, or keep one on by setting it here. `deeplint-rs explain` shows which rules are optional.
+
+Prefer ignoring one rule for some files to turning it off everywhere. A pattern may contain one `*`:
 
 ```toml
 [rules]
-"long-function" = "off"
+"module-use-cycle" = "advisory"
 "silent-fallback" = "error"
 
 [per_file_ignores]
-"libfoo-sys/src/*.rs" = ["unsafe-outside-allowed-modules", "wildcard-reexport"]
-"tests/fixtures/*.rs" = ["long-function"]
+"libfoo-sys/src/*.rs" = ["wildcard-reexport"]
+"src/generated/*.rs" = ["function-similarity"]
 ```
 
 ## Places where something is fine
 
 ```toml
 [review]
-unsafe_allowed_modules = ["my_crate::ffi"]          # unsafe belongs here
 ambient_allowed_modules = ["my_cli::bootstrap"]     # may read environment variables
-internal_modules = ["my_crate::internal"]           # pub items here should be pub(crate)
 ```
-
-Without `unsafe_allowed_modules`, only missing `// SAFETY:` comments are reported.
 
 ## Limits and accepted duplicates
 
@@ -59,8 +57,6 @@ Without `unsafe_allowed_modules`, only missing `// SAFETY:` comments are reporte
 module_hub_fan_in = 6
 module_hub_fan_out = 6
 kitchen_sink_trait_methods = 12
-boolean_state_fields = 4
-wildcard_enum_max_variants = 24
 independent_similarity_pairs = [["crate_a::parse_tag", "crate_b::parse_tag"]]
 ```
 

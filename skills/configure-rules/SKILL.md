@@ -30,6 +30,7 @@ Settings live in one optional file, `deeplint.toml`, next to the workspace's roo
 | Function A must never end up calling function B | `call_path_policies` | [call-paths](call-paths.md) |
 | A result, receipt or failure must not get lost | `effect_result_policies`, `outcome_policies` | [call-paths](call-paths.md) |
 | Shared lints and bans must apply everywhere | none, it is built in | [switched-off-checks](switched-off-checks.md) |
+| Limits on length, nesting, `unwrap` or `unsafe` | none here, use Clippy | [clippy](clippy.md) |
 | Different limits, ignored files, build features, unknown macros | `review`, `per_file_ignores`, `rules`, `analysis` | [review-settings](review-settings.md) |
 
 ## Names

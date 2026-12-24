@@ -1,5 +1,7 @@
 # deeplint-rs initial specification
 
+Spec 0009 overrides the rule defaults and output order below, and lists the rules that were removed.
+
 deeplint-rs is a Rust command-line tool that gives coding agents source evidence and review guidance about workspace architecture and readability. Its implementation is written in Rust. It analyzes Cargo manifests and Rust source without compiling or executing the target project. A finding is a reviewable claim supported by source locations; a diagnostic explains why some requested evidence could not be analyzed. A run may contain both.
 
 This is a Rust design, not a translation of deeplint-py's Python checks. Cargo package dependencies, Rust module paths, re-exports, conditional compilation and macros determine what a source-level conclusion can mean. The first release reports declared structure and bounded source-level maintainability signals only. Runtime calls, test coverage, dead code and health scores require a separately specified observation contract.
@@ -16,7 +18,6 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces.
 | A source module imports from a forbidden sibling through `super`, while a similarly named allowed module is used. | One `forbidden-module-use` finding at the `use` item with resolved source and destination and the named policy. |
 | Two modules import named items from each other. A third `use` is a glob whose destination cannot be resolved to one module. | One `module-use-cycle` finding with an ordered closed witness and sites for its edges. The glob does not create an invented edge. |
 | The same module declarations are scanned with two selected feature sets, one of which excludes a `#[cfg(feature = "extra")]` import. | Findings and their recorded analysis context reflect the active feature set. A disabled item creates no edge. |
-| A function spans 59 physical lines and another spans 60; both reach control-flow depth four. | Both get `deep-nesting`; only the latter gets `long-function`. Their default text and NDJSON messages state what to inspect, when a change helps the caller and when keeping the code is reasonable. |
 | A macro invocation, an unreadable selected file and a readable file with a finding coexist. | Preserve the readable finding. Emit diagnostics for the unreadable file and any macro evidence gap relevant to a requested rule. The summary is partial and the exit status is 2. |
 | A Cargo workspace has renamed dependencies, `src/lib.rs`, `src/main.rs`, an integration test target and an external path dependency. | Cargo identities and target kinds remain distinct. External source is not silently treated as workspace source. |
 | Run with one and then several analysis workers. | NDJSON bytes, exit status and saved source locations are identical. |
@@ -55,8 +56,6 @@ An import edge points from the module containing `use` to the module that owns t
 | `forbidden-crate-dependency` | `error` when a policy matches | A selected package declares a direct normal, build or dev dependency prohibited by a named policy. Anchor at the manifest entry. Include declaring and destination Cargo package identities, dependency kind, rename, optional status and active target/feature context. No transitive inference. |
 | `forbidden-module-use` | `error` when a policy matches | A resolved `use` or `pub use` from a selected module enters a prohibited module prefix, in the workspace, `std` or another crate. Anchor at the import. Include the policy, importer, resolved destination and original path. Type-only distinctions from Python do not apply. |
 | `module-use-cycle` | `advisory` | Emit one finding per strongly connected component of at least two selected internal modules connected by resolved `use` edges. Provide a real closed path and one import site for each edge. Ignore self-edges and unknown destinations. This is a coupling review, not a Rust compilation failure. |
-| `long-function` | `advisory` | A function, method or free function body and signature span at least 60 physical source lines. Include owner, start line, end line and inclusive line count. Exclude attributes and trailing standalone comments; include intervening blank and comment lines. Analyze nested functions independently. |
-| `deep-nesting` | `advisory` | A function body reaches four or more nested statement-level `if`, `else if`, `match`, `for`, `while` or `loop` constructs. Include owner, maximum depth and the ordered construct path. `else if` replaces the preceding decision at the same depth; match arms inherit their `match` depth. Closures and nested functions start their own depth. Expressions, `?`, `await`, `unsafe` and macro token bodies add no depth. |
 | `stringly-lifecycle` | `advisory` | A struct has a `String` field named `status`, `state` or `phase`, at least two `Option` fields, and code in the same module compares the lifecycle field with at least two distinct string literals. Report the field declarations and literal sites. Ask whether an enum with variant-specific data would rule out invalid combinations; retain the shape when it is a wire or storage record parsed into a validated internal type at ingress. |
 | `error-string-erasure` | `advisory` | A public library function returning `Result<_, String>` directly returns `Err(e.to_string())`, `Err(format!(...))` or propagates a direct `.map_err(|e| e.to_string())?`. Report its signature and conversion site. Ask whether the caller needs an error variant, cause, receipt ID or partial outcome; retain string formatting in a presentation adapter. Do not report binary-target CLI functions or infer that all strings are unsafe. |
 | `pass-through-wrapper` | `advisory` | A public free or inherent method has a body consisting solely of returning one resolved call whose arguments are exactly its parameters in declaration order, with no validation, transformation, side effect, state transition or other statement. Report wrapper, callee and call site. Exclude trait implementations, re-exports, configured compatibility facades and macro-expanded bodies. Ask what stable contract the wrapper owns before removing it. |
@@ -89,7 +88,7 @@ default_features = true
 
 [rules]
 module-use-cycle = "advisory"
-long-function = "off"
+pass-through-wrapper = "off"
 
 [review]
 compatibility_facades = ["shop_core::legacy::submit"]
@@ -110,7 +109,7 @@ functions = ["shop_runtime::state::authorize"]
 collections = ["history"]
 
 [per_file_ignores]
-"crates/shop/tests/fixtures/*.rs" = ["long-function"]
+"crates/shop/tests/fixtures/*.rs" = ["function-similarity"]
 ```
 
 Policy names are unique and nonempty. Prefix lists are nonempty and match exact path segments or descendants. Package policies compare Cargo package identities, not the local dependency alias. Module policies compare resolved module identities, not the textual spelling of `use`. Hot-path functions and compatibility facades are exact resolved symbols; unknown or ambiguous symbols produce configuration diagnostics. Hot-path collection names must be parameters of the named function. Reject unknown settings, malformed feature selections, invalid target triples, unknown rules and invalid severities with actionable diagnostics. A path outside the workspace is an input error. Suppressions for the first release are exact rule IDs in root-relative per-file configuration; source comments are deferred until their placement and rationale syntax are specified. A suppressed finding does not remove graph facts used by other rules.
@@ -120,7 +119,7 @@ Policy names are unique and nonempty. Prefix lists are nonempty and match exact 
 Text shows location, effective severity, rule, measured evidence and review guidance. NDJSON emits a `finding` or `diagnostic` record for each result and exactly one final `summary`, including empty and partial runs. Every record has `schema_version` and `type`. Locations are workspace-relative, slash-separated, one-based lines and one-based Unicode scalar columns. Missing locations are `null`; they are never invented from a neighboring item. Evidence names the analysis context needed to interpret the result.
 
 ```jsonl
-{"schema_version":1,"type":"finding","rule":"long-function","severity":"advisory","path":"crates/shop/src/lib.rs","line":8,"column":1,"message":"Review this 60-line function: can a caller-facing step be named and extracted? Keep it together if the sequence is easier to verify as one unit.","evidence":{"owner":"shop::checkout","start_line":8,"end_line":67,"line_count":60,"context":{"target":"x86_64-unknown-linux-gnu","features":["shop/extra"]}}}
+{"schema_version":1,"type":"finding","rule":"error-string-erasure","severity":"advisory","path":"crates/shop/src/lib.rs","line":8,"column":1,"message":"…","evidence":{"owner":"shop::checkout","context":{"target":"x86_64-unknown-linux-gnu","features":["shop/extra"]}}}
 {"schema_version":1,"type":"summary","status":"complete","errors":0,"advisories":1,"diagnostics":0}
 ```
 

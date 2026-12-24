@@ -16,7 +16,7 @@ fn project(source: &str, config: &str) -> TempDir {
 fn run(root: &Path) -> (i32, Vec<Value>) {
     let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
         .current_dir(root)
-        .args(["check", "--format", "ndjson"])
+        .args(["check", "--all", "--format", "ndjson"])
         .output()
         .expect("run binary");
     let records = String::from_utf8(output.stdout)
@@ -69,7 +69,7 @@ fn enabled_feature_activates_import_edge() {
     );
     let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
         .current_dir(fixture.path())
-        .args(["check", "--format", "ndjson", "--feature", "extra"])
+        .args(["check", "--all", "--format", "ndjson", "--feature", "extra"])
         .output()
         .unwrap();
     let records: Vec<Value> = String::from_utf8(output.stdout)
@@ -88,6 +88,7 @@ fn requested_target_controls_cfg_edges() {
         .current_dir(fixture.path())
         .args([
             "check",
+            "--all",
             "--format",
             "ndjson",
             "--target",
@@ -111,7 +112,7 @@ fn requested_target_controls_cfg_edges() {
 fn invalid_severity_names_allowed_choices() {
     let fixture = project(
         "pub fn call() {}\n",
-        "[rules]\nlong-function = \"warning\"\n",
+        "[rules]\nmodule-use-cycle = \"warning\"\n",
     );
     let (exit, records) = run(fixture.path());
     assert_eq!(exit, 2);
@@ -157,7 +158,7 @@ fn missing_manifest_still_has_ndjson_summary() {
     let empty = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
         .current_dir(empty.path())
-        .args(["check", "--format", "ndjson"])
+        .args(["check", "--all", "--format", "ndjson"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -431,45 +432,6 @@ fn similar_shape_with_distinct_operations_is_not_a_duplicate() {
     assert!(findings(&records, "function-similarity").is_empty());
 }
 #[test]
-fn readability_thresholds_and_positions() {
-    let mut source = String::from(
-        "pub fn review(x: u8) {\n    if x > 0 { if x > 1 { if x > 2 { if x > 3 { let _ = x; } } } }\n",
-    );
-    for _ in 0..57 {
-        source.push_str("    // deliberate span\n");
-    }
-    source.push_str("    let _ = x;\n}\n");
-    source.push_str("pub fn trailing() { let x = 1;\n");
-    for _ in 0..60 {
-        source.push_str("    // trailing comment\n");
-    }
-    source.push_str("}\n");
-    let fixture = project(&source, "");
-    let (_, records) = run(fixture.path());
-    let length = findings(&records, "long-function");
-    assert_eq!(length.len(), 1);
-    assert_eq!(length[0]["evidence"]["line_count"], 60);
-    let depth = findings(&records, "deep-nesting");
-    assert_eq!(depth.len(), 1);
-    assert_eq!(depth[0]["evidence"]["depth"], 4);
-}
-
-#[test]
-fn nested_function_depth_is_independent() {
-    let source = "pub fn outer() {\n    fn inner(x: u8) { if x > 0 { if x > 1 { if x > 2 { if x > 3 {} } } } }\n    inner(4);\n}\n";
-    let fixture = project(source, "");
-    let (_, records) = run(fixture.path());
-    let depth = findings(&records, "deep-nesting");
-    assert_eq!(depth.len(), 1);
-    assert!(
-        depth[0]["evidence"]["owner"]
-            .as_str()
-            .unwrap()
-            .ends_with("outer::inner")
-    );
-}
-
-#[test]
 fn lifecycle_and_hot_path_rules_have_counterexamples() {
     let source = r#"
 pub struct Attempt { status: String, executor: Option<String>, started: Option<u64> }
@@ -651,12 +613,12 @@ fn serial_and_parallel_output_match() {
     let binary = env!("CARGO_BIN_EXE_deeplint-rs");
     let serial = Command::new(binary)
         .current_dir(fixture.path())
-        .args(["check", "--format", "ndjson", "-n", "1"])
+        .args(["check", "--all", "--format", "ndjson", "-n", "1"])
         .output()
         .unwrap();
     let parallel = Command::new(binary)
         .current_dir(fixture.path())
-        .args(["check", "--format", "ndjson", "-n", "2"])
+        .args(["check", "--all", "--format", "ndjson", "-n", "2"])
         .output()
         .unwrap();
     assert_eq!(serial.status, parallel.status);
@@ -807,7 +769,7 @@ fn macro_rules_definition_alone_does_not_make_scan_partial() {
 fn deeplint_workspace_scans_without_findings_or_gaps() {
     let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["check", "--format", "ndjson"])
+        .args(["check", "--all", "--format", "ndjson"])
         .output()
         .unwrap();
     assert!(
@@ -831,9 +793,9 @@ fn method_cfg_respects_target_and_unknown_conditions() {
         r#"pub struct Runner;
 impl Runner {
     #[cfg(target_os = "linux")]
-    pub fn linux_only() { if true { if true { if true { if true {} } } } }
+    pub fn linux_only(text: &str) -> u8 { text.parse().unwrap_or(0) }
     #[cfg(target_os = "macos")]
-    pub fn mac_only() { if true { if true { if true { if true {} } } } }
+    pub fn mac_only(text: &str) -> u8 { text.parse().unwrap_or(0) }
 }
 "#,
         "",
@@ -853,11 +815,11 @@ impl Runner {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        let matches = findings(&records, "deep-nesting");
+        let matches = findings(&records, "silent-fallback");
         assert_eq!(matches.len(), 1, "{records:?}");
         assert_eq!(matches[0]["evidence"]["owner"], expected);
     }
-    fs::write(fixture.path().join("src/lib.rs"), "pub struct Runner; impl Runner { #[cfg(unknown_condition)] pub fn unknown() { if true { if true { if true { if true {} } } } } }\n").unwrap();
+    fs::write(fixture.path().join("src/lib.rs"), "pub struct Runner; impl Runner { #[cfg(unknown_condition)] pub fn unknown(text: &str) -> u8 { text.parse().unwrap_or(0) } }\n").unwrap();
     let (exit, records) = run(fixture.path());
     assert_eq!(exit, 2);
     assert!(
@@ -865,7 +827,7 @@ impl Runner {
             .iter()
             .any(|record| record["code"] == "cfg-unavailable")
     );
-    assert!(findings(&records, "deep-nesting").is_empty());
+    assert!(findings(&records, "silent-fallback").is_empty());
 }
 
 #[test]

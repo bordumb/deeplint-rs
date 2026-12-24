@@ -27,13 +27,14 @@ For duplicated code, name the shared rule that would force the copies to change 
 ## Steps
 
 1. Confirm which rules or paths are in scope; the default is every finding. From the Cargo workspace root, save `deeplint-rs check --format ndjson` outside the repository. A finding's ID is its line number in that file.
-2. Read the summary and diagnostics. Exit 2 or `status: partial` means some code was not analyzed: findings remain valid, but absence proves nothing. Code behind optional features is not scanned by default: if the project has important ones, scan again with `--feature NAME` and say which features each count covers.
-3. Read the target's contributor and AI-use policies. Report any limit on acting on the results.
-4. Group findings by rule and shared cause. Run `deeplint-rs explain RULE` for each rule present.
-5. Open each site, plus the callers, helpers or tests its question depends on. One reason may cover a group only if you checked that it holds for every member. If one rule has too many findings to open, read the ones in the most used code first, mark the rest `unsure` with `not read`, and give both counts.
-6. Write a ledger beside the report, one line per verdict and reason: `{"ids":[12,15],"verdict":"keep","reason":"..."}`.
-7. For every `fix`, write the strongest case for leaving the code alone. If it shows there is no cost, change the verdict.
-8. Check that the ledger covers every finding in scope exactly once. This must print nothing (narrow the `select` to match a smaller scope):
+2. Findings come best first. The last line may say how many more the optional rules found; those rarely need a fix. Add `--all` to include them when the user wants a full review, or when tests or module structure are in scope. Length, nesting, `unwrap` and `unsafe` are left to Clippy: `deeplint-rs skills configure-rules/clippy` lists the lints.
+3. Read the summary and diagnostics. Exit 2 or `status: partial` means some code was not analyzed: findings remain valid, but absence proves nothing. Code behind optional features is not scanned by default: if the project has important ones, scan again with `--feature NAME` and say which features each count covers.
+4. Read the target's contributor and AI-use policies. Report any limit on acting on the results.
+5. Group findings by rule and shared cause. Run `deeplint-rs explain RULE` for each rule present.
+6. Open each site, plus the callers, helpers or tests its question depends on. One reason may cover a group only if you checked that it holds for every member. If one rule has too many findings to open, read the ones in the most used code first, mark the rest `unsure` with `not read`, and give both counts.
+7. Write a ledger beside the report, one line per verdict and reason: `{"ids":[12,15],"verdict":"keep","reason":"..."}`.
+8. For every `fix`, write the strongest case for leaving the code alone. If it shows there is no cost, change the verdict.
+9. Check that the ledger covers every finding in scope exactly once. This must print nothing (narrow the `select` to match a smaller scope):
 
    ```sh
    diff <(jq -r 'select(.type=="finding")|input_line_number' report.ndjson | sort) <(jq -r '.ids[]' ledger.ndjson | sort)

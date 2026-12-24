@@ -18,7 +18,6 @@ pub(crate) struct FactContext<'a> {
     pub module: &'a str,
     pub target: &'a str,
     pub is_library: bool,
-    pub is_bin: bool,
     pub is_test: bool,
     pub is_non_prod: bool,
     pub selected: bool,
@@ -52,40 +51,6 @@ pub(crate) fn site(root: &Path, path: &Path, span: Span) -> Site {
         line: start.line,
         column: start.column + 1,
     }
-}
-
-pub(crate) fn has_safety_comment(lines: &[&str], line: usize, allow_doc_header: bool) -> bool {
-    if line == 0 || lines.is_empty() {
-        return false;
-    }
-    let idx = line.saturating_sub(1).min(lines.len() - 1);
-    if line_has_safety_marker(lines[idx], allow_doc_header) {
-        return true;
-    }
-    let mut cursor = idx;
-    while cursor > 0 {
-        cursor -= 1;
-        let trimmed = lines[cursor].trim();
-        if line_has_safety_marker(trimmed, allow_doc_header) {
-            return true;
-        }
-        if trimmed.is_empty()
-            || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
-            || trimmed.ends_with("*/")
-            || trimmed.starts_with("#[")
-        {
-            continue;
-        }
-        break;
-    }
-    false
-}
-
-fn line_has_safety_marker(line: &str, allow_doc_header: bool) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("safety:") || (allow_doc_header && lower.contains("# safety"))
 }
 
 pub(crate) fn doc_text(attrs: &[syn::Attribute]) -> String {
@@ -680,27 +645,11 @@ fn returns_fallible_self(output: &syn::ReturnType, struct_ident: &str) -> bool {
     head == "Self" || head == struct_ident
 }
 
-pub(crate) fn is_ffi_item(attrs: &[syn::Attribute], abi: Option<&syn::Abi>) -> bool {
-    if abi.is_some() {
-        return true;
-    }
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("no_mangle")
-            || attr.path().is_ident("export_name")
-            || attr
-                .meta
-                .to_token_stream()
-                .to_string()
-                .contains("no_mangle")
-    })
-}
-
 pub(crate) fn record_public_item(
     ctx: &FactContext<'_>,
     name: &str,
     kind: &'static str,
     span: Span,
-    is_ffi: bool,
     out: &mut Vec<PublicItemFact>,
 ) {
     out.push(PublicItemFact {
@@ -710,9 +659,7 @@ pub(crate) fn record_public_item(
         kind,
         site: site(ctx.root, ctx.path, span),
         is_library: ctx.is_library,
-        is_bin: ctx.is_bin,
         is_test: ctx.is_test,
-        is_ffi,
         selected: ctx.selected,
     });
 }
@@ -952,7 +899,6 @@ impl<'ast> Visit<'ast> for UnsafeBlockCollector<'_> {
             owner: self.owner.to_string(),
             module: self.ctx.module.to_string(),
             kind: "unsafe-block",
-            has_safety_comment: has_safety_comment(self.ctx.lines, loc.line, false),
             site: loc,
             is_test: self.ctx.is_non_prod,
             selected: self.ctx.selected,
@@ -1094,7 +1040,6 @@ pub(crate) fn collect_test_hazards_items(
             }
             syn::Item::Fn(func) => {
                 let owner = format!("{module}::{}", func.sig.ident);
-                check_ignore_attr(root, path, module, &owner, &func.attrs, selected, out);
                 collect_test_hazards_block(root, path, module, &owner, &func.block, selected, out);
             }
             syn::Item::Static(st) => {
@@ -1136,29 +1081,6 @@ pub(crate) fn out_of_line_mod_file(
         direct
     } else {
         base.join(name).join("mod.rs")
-    }
-}
-
-fn check_ignore_attr(
-    root: &Path,
-    path: &Path,
-    module: &str,
-    owner: &str,
-    attrs: &[syn::Attribute],
-    selected: bool,
-    out: &mut Vec<TestHazardFact>,
-) {
-    for attr in attrs {
-        if attr.path().is_ident("ignore") && matches!(attr.meta, syn::Meta::Path(_)) {
-            out.push(TestHazardFact {
-                owner: owner.to_string(),
-                module: module.to_string(),
-                hazard_kind: "unexplained-ignore",
-                detail: "#[ignore] without reason".to_string(),
-                site: site(root, path, attr.span()),
-                selected,
-            });
-        }
     }
 }
 
@@ -1323,56 +1245,6 @@ pub(crate) fn workspace_root_dependencies(root: &Path) -> BTreeSet<String> {
         deps.insert(pkg.to_string());
     }
     deps
-}
-
-pub(crate) fn is_bool_state_field_type(ty: &syn::Type) -> bool {
-    let syn::Type::Path(tp) = ty else {
-        return false;
-    };
-    tp.qself.is_none()
-        && tp.path.segments.last().is_some_and(|seg| {
-            matches!(seg.arguments, syn::PathArguments::None)
-                && (seg.ident == "bool" || seg.ident == "AtomicBool")
-        })
-}
-
-pub(crate) fn is_config_or_builder_struct(ident: &syn::Ident, attrs: &[syn::Attribute]) -> bool {
-    let name = ident.to_string();
-    let dto_suffix = [
-        "Config", "Options", "Opts", "Settings", "Builder", "Flags", "Args", "Cli", "Params",
-        "Context", "Ctx", "Scope",
-    ]
-    .iter()
-    .any(|suffix| name.ends_with(suffix));
-    dto_suffix || attrs.iter().any(has_dto_derive)
-}
-
-fn has_dto_derive(attr: &syn::Attribute) -> bool {
-    if !attr.path().is_ident("derive") {
-        return false;
-    }
-    let syn::Meta::List(list) = &attr.meta else {
-        return false;
-    };
-    let Ok(paths) = syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated
-        .parse2(list.tokens.clone())
-    else {
-        return false;
-    };
-    paths.iter().any(|path| {
-        path.segments.last().is_some_and(|seg| {
-            matches!(
-                seg.ident.to_string().as_str(),
-                "Parser" | "Args" | "Subcommand" | "Deserialize"
-            )
-        })
-    })
-}
-
-pub(crate) fn has_non_exhaustive(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("non_exhaustive"))
 }
 
 pub(crate) fn use_paths(

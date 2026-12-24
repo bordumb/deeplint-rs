@@ -11,7 +11,7 @@ Exercise the installed binary in an empty directory.
 | `skills` | Lists every file under `skills/` as the command that prints it, with its description. |
 | `skills NAME` | Prints the page without its header. A skill's main page also lists its other pages. `NAME.md` works too. |
 | `skills` with an unknown name | Exit 2, with the list on standard error. |
-| `explain` | Lists every rule with its default severity and an example. |
+| `explain` | Lists every rule with its default severity, or `optional`, and an example. |
 | `explain RULE` | Ends with the page for its settings, when a page names the rule under `rules`. |
 | `--help` | Describes every command and says where to start. |
 | `check` with an invalid `deeplint.toml` | The message names `deeplint-rs skills configure-rules`. |

@@ -25,18 +25,16 @@ pub(crate) fn evaluate_extended(
     boundary_type_leakage(inv, &aliases, config, context, out);
     ambient_global_state(inv, &aliases, &imports, config, context, out);
     invariant_bypass_pub_fields(inv, config, context, out);
-    overbroad_pub_visibility(inv, config, context, out);
     wildcard_reexports(inv, config, context, out);
     non_additive_features(inv, config, context, out);
     workspace_dependency_drift(inv, config, context, out);
     opaque_library_errors(inv, &aliases, config, context, out);
     crate::rules_failures::evaluate_failures(inv, config, context, out);
     discarded_effect_results(inv, &imports, config, context, out);
-    unsafe_containment(inv, config, context, out);
     blocking_in_async(inv, &aliases, config, context, out);
     kitchen_sink_traits(inv, config, context, out);
     test_isolation_hazards(inv, config, context, out);
-    crate::rules_slop::evaluate_slop(inv, &aliases, &imports, config, context, out);
+    crate::rules_slop::evaluate_slop(inv, config, context, out);
 }
 
 pub(crate) fn build_structure_snapshot(inv: &Inventory, edges: &[Edge]) -> StructureSnapshot {
@@ -536,54 +534,6 @@ fn invariant_bypass_pub_fields(
     }
 }
 
-fn overbroad_pub_visibility(
-    inv: &Inventory,
-    config: &Config,
-    context: &Context,
-    out: &mut Vec<Finding>,
-) {
-    let lib_sites: BTreeSet<(&str, usize, &str)> = inv
-        .public_items
-        .iter()
-        .filter(|i| i.is_library)
-        .map(|i| (i.site.path.as_str(), i.site.line, i.kind))
-        .collect();
-    for item in inv
-        .public_items
-        .iter()
-        .filter(|i| i.selected && !i.is_test && !i.is_ffi)
-    {
-        let is_internal_cfg = config
-            .review
-            .internal_modules
-            .iter()
-            .any(|m| prefix(m, &item.module, "::"));
-        let reason = if item.is_bin && !item.is_library {
-            if lib_sites.contains(&(item.site.path.as_str(), item.site.line, item.kind)) {
-                continue;
-            }
-            "binary-target"
-        } else if is_internal_cfg {
-            "internal-module"
-        } else {
-            continue;
-        };
-        emit(
-            out,
-            config,
-            context,
-            "overbroad-pub-visibility",
-            &item.site,
-            format!(
-                "{} is declared pub in a {}. Investigate narrowing visibility to pub(crate) or private; retain pub if the file is shared with a public library surface.",
-                item.name,
-                reason.replace('-', " ")
-            ),
-            json!({"owner":item.name,"kind":item.kind,"reason":reason}),
-        );
-    }
-}
-
 fn wildcard_reexports(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
     for import in inv.imports.iter().filter(|i| {
         i.selected
@@ -666,43 +616,8 @@ fn workspace_dependency_drift(
     context: &Context,
     out: &mut Vec<Finding>,
 ) {
-    undeclared_feature_cfgs(inv, config, context, out);
     bypasses_workspace_deps(inv, config, context, out);
     cross_member_dep_drift(inv, config, context, out);
-}
-
-fn undeclared_feature_cfgs(
-    inv: &Inventory,
-    config: &Config,
-    context: &Context,
-    out: &mut Vec<Finding>,
-) {
-    let declared: BTreeMap<&str, &BTreeSet<String>> = inv
-        .packages
-        .iter()
-        .map(|p| (p.name.as_str(), &p.declared_features))
-        .collect();
-    let mut seen = BTreeSet::new();
-    for fc in inv.feature_cfgs.iter().filter(|f| f.selected) {
-        let Some(features) = declared.get(fc.package.as_str()) else {
-            continue;
-        };
-        if features.contains(&fc.feature) || !seen.insert((&fc.package, &fc.module, &fc.feature)) {
-            continue;
-        }
-        emit(
-            out,
-            config,
-            context,
-            "workspace-dependency-drift",
-            &fc.site,
-            format!(
-                "#[cfg(feature = {:?})] is not declared in {}'s Cargo.toml [features]. Declare the feature or remove the dead gate; retain only if injected by custom rustc cfg flags.",
-                fc.feature, fc.package
-            ),
-            json!({"kind":"undeclared-feature","package":fc.package,"feature":fc.feature,"module":fc.module}),
-        );
-    }
 }
 
 fn bypasses_workspace_deps(
@@ -1040,45 +955,6 @@ impl<'ast> Visit<'ast> for DiscardedResultCollector<'_> {
     }
 }
 
-fn unsafe_containment(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec<Finding>) {
-    let enforce_modules = !config.review.unsafe_allowed_modules.is_empty();
-    let mut reported = BTreeSet::new();
-    for u in inv.unsafe_sites.iter().filter(|u| u.selected && !u.is_test) {
-        let outside = enforce_modules
-            && !config
-                .review
-                .unsafe_allowed_modules
-                .iter()
-                .any(|m| prefix(m, &u.module, "::"));
-        if !outside && u.has_safety_comment {
-            continue;
-        }
-        if !reported.insert((&u.owner, u.kind)) {
-            continue;
-        }
-        let reason = match (outside, !u.has_safety_comment) {
-            (true, true) => {
-                "outside unsafe_allowed_modules and missing adjacent // SAFETY: comment"
-            }
-            (true, false) => "outside unsafe_allowed_modules",
-            (false, true) => "missing adjacent // SAFETY: comment",
-            (false, false) => continue,
-        };
-        emit(
-            out,
-            config,
-            context,
-            "unsafe-outside-allowed-modules",
-            &u.site,
-            format!(
-                "{} uses {} ({}). Quarantine unsafe code into an allowed module and document the upheld safety invariant; retain if this module owns the low-level boundary.",
-                u.owner, u.kind, reason
-            ),
-            json!({"owner":u.owner,"module":u.module,"kind":u.kind,"outside_allowed_modules":outside,"has_safety_comment":u.has_safety_comment}),
-        );
-    }
-}
-
 fn blocking_in_async(
     inv: &Inventory,
     aliases: &ModuleAliasMap,
@@ -1218,7 +1094,7 @@ fn test_isolation_hazards(
             "test-isolation-hazard",
             &h.site,
             format!(
-                "{} has a test isolation hazard ({}: {}). Prefer per-test tempdirs, injected config, and documented #[ignore = \"reason\"]; retain if the test is explicitly serialized.",
+                "{} has a test isolation hazard ({}: {}). Prefer per-test tempdirs and injected config; retain if the test is explicitly serialized.",
                 h.owner, h.hazard_kind, h.detail
             ),
             json!({"owner":h.owner,"hazard_kind":h.hazard_kind,"detail":h.detail,"line":h.site.line}),

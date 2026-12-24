@@ -13,7 +13,7 @@ fn report(dir: &TempDir, name: &str, status: &str, target: &str, findings: &[Val
 }
 
 fn finding(owner: &str, path: &str, line_count: usize) -> Value {
-    json!({"schema_version":1,"type":"finding","rule":"long-function","severity":"advisory","path":path,"line":4,"column":1,"message":"review","evidence":{"owner":owner,"start_line":4,"end_line":3+line_count,"line_count":line_count}})
+    json!({"schema_version":1,"type":"finding","rule":"pass-through-wrapper","severity":"advisory","path":path,"line":4,"column":1,"message":"review","evidence":{"owner":owner,"start_line":4,"end_line":3+line_count,"line_count":line_count}})
 }
 
 fn compare(base: &str, candidate: &str, moves: &[&str]) -> (i32, Vec<Value>) {
@@ -161,39 +161,6 @@ fn malformed_missing_and_repeated_summaries_are_rejected() {
     }
 }
 
-#[test]
-fn split_test_reports_count_maximum_and_cumulative_flagged_lines() {
-    let dir = TempDir::new().unwrap();
-    let base = report(
-        &dir,
-        "base.ndjson",
-        "complete",
-        "aarch64-apple-darwin",
-        &[finding("scenario::one", "tests/scenario.rs", 3000)],
-    );
-    let candidate = report(
-        &dir,
-        "candidate.ndjson",
-        "complete",
-        "aarch64-apple-darwin",
-        &[
-            finding("scenario::a", "tests/a.rs", 1200),
-            finding("scenario::b", "tests/b.rs", 1100),
-            finding("scenario::c", "tests/c.rs", 900),
-        ],
-    );
-    let (exit, records) = compare(&base, &candidate, &[]);
-    assert_eq!(exit, 0);
-    let size = records
-        .iter()
-        .find(|record| record["type"] == "comparison-size" && record["scope"] == "test")
-        .unwrap();
-    assert_eq!(size["base_max_flagged_function_lines"], 3000);
-    assert_eq!(size["candidate_max_flagged_function_lines"], 1200);
-    assert_eq!(size["base_cumulative_flagged_function_lines"], 3000);
-    assert_eq!(size["candidate_cumulative_flagged_function_lines"], 3200);
-}
-
 fn write_structured_report(dir: &TempDir, name: &str, structure: Value) -> String {
     let context = json!({"target":"aarch64-apple-darwin","features":[],"default_features":true,"packages":["fixture"],"target_kinds":["lib"]});
     let path = dir.path().join(name);
@@ -252,4 +219,21 @@ fn compare_emits_structural_deltas_when_snapshots_present() {
         2
     );
     assert_eq!(structure["pub_item_changes"]["fixture::a"]["candidate"], 5);
+}
+
+#[test]
+fn a_report_with_a_removed_rule_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let mut old = finding("fixture::run", "src/lib.rs", 60);
+    old["rule"] = json!("long-function");
+    let target = "aarch64-apple-darwin";
+    let base = report(&dir, "base.ndjson", "complete", target, &[old]);
+    let candidate = report(&dir, "candidate.ndjson", "complete", target, &[]);
+    let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
+        .args(["compare", &base, &candidate])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stderr) + String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("clippy::too_many_lines"), "{text}");
 }

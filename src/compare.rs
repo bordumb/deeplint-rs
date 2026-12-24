@@ -14,6 +14,8 @@ struct Summary {
     context: Context,
     #[serde(default)]
     structure: Option<StructureSnapshot>,
+    #[serde(default)]
+    not_shown: BTreeMap<String, usize>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +32,7 @@ struct Report {
     context: Context,
     findings: Vec<Finding>,
     structure: Option<StructureSnapshot>,
+    not_shown: BTreeMap<String, usize>,
 }
 
 fn read_report(path: &Path) -> Result<Report, String> {
@@ -83,6 +86,7 @@ fn read_report(path: &Path) -> Result<Report, String> {
         context: summary.context,
         findings,
         structure: summary.structure,
+        not_shown: summary.not_shown,
     })
 }
 
@@ -203,8 +207,15 @@ fn measurements(finding: &Finding) -> Value {
 }
 
 /// Read two saved reports, validate their context and print a deterministic comparison.
-pub fn run(base: &Path, candidate: &Path, format: &str, move_args: &[String]) -> i32 {
-    match compare(base, candidate, move_args) {
+/// `rule_problem` says what is wrong with a rule name that this version does not have.
+pub fn run(
+    base: &Path,
+    candidate: &Path,
+    format: &str,
+    move_args: &[String],
+    rule_problem: impl Fn(&str) -> Option<String>,
+) -> i32 {
+    match compare(base, candidate, move_args, rule_problem) {
         Ok(records) => {
             if format == "ndjson" {
                 for record in records {
@@ -229,14 +240,6 @@ fn print_text_record(record: &Value) {
             record["rule"].as_str().unwrap_or(""),
             record["base"],
             record["candidate"]
-        ),
-        "comparison-size" => println!(
-            "{} flagged function lines: max {} -> {}, cumulative {} -> {}",
-            record["scope"].as_str().unwrap_or(""),
-            record["base_max_flagged_function_lines"],
-            record["candidate_max_flagged_function_lines"],
-            record["base_cumulative_flagged_function_lines"],
-            record["candidate_cumulative_flagged_function_lines"]
         ),
         "comparison-finding" => println!(
             "{} {} {}: {} -> {}{}",
@@ -292,11 +295,27 @@ fn compare(
     base_path: &Path,
     candidate_path: &Path,
     move_args: &[String],
+    rule_problem: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<Value>, String> {
     let base = read_report(base_path)?;
     let candidate = read_report(candidate_path)?;
     if base.context != candidate.context {
         return Err("analysis contexts differ; rerun with the same target, features, packages and target kinds".into());
+    }
+    let mut findings = base.findings.iter().chain(&candidate.findings);
+    if let Some(problem) = findings.find_map(|finding| rule_problem(&finding.rule)) {
+        return Err(format!(
+            "a report comes from another version of deeplint-rs; rerun both. {problem}"
+        ));
+    }
+    let is_hidden_on_one_side = |hidden: &Report, shown: &Report| {
+        let mut findings = shown.findings.iter();
+        findings.any(|finding| hidden.not_shown.contains_key(finding.rule.as_str()))
+    };
+    if is_hidden_on_one_side(&base, &candidate) || is_hidden_on_one_side(&candidate, &base) {
+        return Err(
+            "only one report shows the optional rules; rerun both with or without --all".into(),
+        );
     }
     let moved = validated_moves(&base, &candidate, move_args)?;
     let base_index = indexed(&base, &BTreeMap::new())?;
@@ -511,40 +530,9 @@ fn append_group_records(
 ) -> Result<(), String> {
     let before = rule_counts(base);
     let after = rule_counts(candidate);
-    for scope_name in ["production", "test"] {
-        let (base_max, base_total) = size_metrics(base, scope_name)?;
-        let (candidate_max, candidate_total) = size_metrics(candidate, scope_name)?;
-        records.push(json!({"schema_version":1,"type":"comparison-size","base_report":base_label,"candidate_report":candidate_label,"scope":scope_name,"base_max_flagged_function_lines":base_max,"candidate_max_flagged_function_lines":candidate_max,"base_cumulative_flagged_function_lines":base_total,"candidate_cumulative_flagged_function_lines":candidate_total}));
-    }
     let groups: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
     for (scope, rule) in groups {
         records.push(json!({"schema_version":1,"type":"comparison-count","base_report":base_label,"candidate_report":candidate_label,"scope":scope,"rule":rule,"base":before.get(&(scope.clone(),rule.clone())).copied().unwrap_or(0),"candidate":after.get(&(scope,rule)).copied().unwrap_or(0)}));
     }
     Ok(())
-}
-
-fn size_metrics(report: &Report, scope_name: &str) -> Result<(u64, u64), String> {
-    let mut maximum = 0;
-    let mut total: u64 = 0;
-    for finding in report
-        .findings
-        .iter()
-        .filter(|finding| finding.rule == "long-function" && scope(&finding.path) == scope_name)
-    {
-        let lines = finding
-            .evidence
-            .get("line_count")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                format!(
-                    "long-function finding at {}:{} has no line_count",
-                    finding.path, finding.line
-                )
-            })?;
-        maximum = maximum.max(lines);
-        total = total
-            .checked_add(lines)
-            .ok_or("flagged line total overflow")?;
-    }
-    Ok((maximum, total))
 }

@@ -66,6 +66,9 @@ pub struct Finding {
     pub column: usize,
     pub message: String,
     pub evidence: Value,
+    /// Orders the findings of one rule, largest first.
+    #[serde(skip)]
+    pub weight: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -221,7 +224,6 @@ pub struct Function {
     pub end_line: usize,
     pub is_public: bool,
     pub is_doc_hidden: bool,
-    pub is_index_impl: bool,
     pub is_trait_impl: bool,
     pub is_library: bool,
     pub is_test: bool,
@@ -267,28 +269,11 @@ pub struct StructFact {
     pub site: Site,
     pub is_public: bool,
     pub is_externally_visible: bool,
-    pub is_config_or_cli_dto: bool,
     pub is_test: bool,
     pub status_field: Option<String>,
-    pub bool_fields: Vec<String>,
     pub option_fields: Vec<String>,
     pub pub_fields: Vec<PubField>,
     pub module: String,
-    pub selected: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct EnumFact {
-    pub name: String,
-    pub ident: String,
-    pub module: String,
-    pub target: String,
-    pub package: String,
-    pub site: Site,
-    pub variants: Vec<String>,
-    pub is_public: bool,
-    pub is_non_exhaustive: bool,
-    pub is_test: bool,
     pub selected: bool,
 }
 
@@ -308,9 +293,7 @@ pub struct PublicItemFact {
     pub kind: &'static str,
     pub site: Site,
     pub is_library: bool,
-    pub is_bin: bool,
     pub is_test: bool,
-    pub is_ffi: bool,
     pub selected: bool,
 }
 
@@ -331,7 +314,6 @@ pub struct UnsafeFact {
     pub module: String,
     pub kind: &'static str,
     pub site: Site,
-    pub has_safety_comment: bool,
     pub is_test: bool,
     pub selected: bool,
 }

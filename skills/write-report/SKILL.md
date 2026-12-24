@@ -13,7 +13,7 @@ The report is for a person who decides what to fix. They should understand the s
 
 1. Triage first, with `deeplint-rs skills triage-findings`. A report without triage is a list of guesses. Take the counts from the triage ledger.
 2. Save the evidence: `deeplint-rs check --format ndjson > report.ndjson`, outside the repository. Note the commit and the settings used.
-3. Group what survived by cause, not by rule. One god object may explain a long function, deep nesting and a hub.
+3. Group what survived by cause, not by rule. One god object may explain a copied function, a cycle and a hub.
 4. Choose the sections. Use [the template](template.md), printed by `deeplint-rs skills write-report/template`: it says which theme each rule belongs to. Leave out a theme that has no result, and say in "What was checked" that it was clean or not checked.
 5. Write each problem in the style described below.
 6. Add a diagram or a formula where the template says it helps. Most problems need neither. Every diagram shows "Current" above "Suggested".
