@@ -747,7 +747,8 @@ fn micro_helper_duplication_catches_cross_module_clones_and_honors_exemptions() 
     assert_eq!(exit, 0);
     let hits = findings(&records, "micro-helper-duplication");
     assert_eq!(hits.len(), 2, "unexpected micro-helper hits: {hits:?}");
-    assert_eq!(hits[0]["evidence"]["statement_count"], 4);
+    // One of the five is a `return` inside an `if`.
+    assert_eq!(hits[0]["evidence"]["statement_count"], 5);
     assert!(hits[0]["evidence"]["token_count"].as_u64().unwrap() >= 24);
 
     fs::write(
@@ -896,4 +897,19 @@ fn weak_test_assertion_sees_indirect_assertions() {
             "fixture::tests::hollow_plain_unwrap",
         ]
     );
+}
+
+#[test]
+fn micro_helper_duplication_counts_statements_inside_blocks() {
+    // Two statements at the top, four in all.
+    let helper = "pub fn take(value: Option<u8>) -> Result<u8, String> {\n    let mut held = value;\n    if let Some(inner) = held.as_mut() {\n        Ok(inner.saturating_add(1))\n    } else {\n        Err(\"nothing to take\".to_string())\n    }\n}\n";
+    let dir = project(
+        &format!("pub mod a {{ {helper} }}\npub mod b {{ {helper} }}\n"),
+        "",
+    );
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let hits = findings(&records, "micro-helper-duplication");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["evidence"]["statement_count"], 4);
 }

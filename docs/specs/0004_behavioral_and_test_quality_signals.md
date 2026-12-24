@@ -20,7 +20,7 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces 
 | `boolean-state-machine` | `advisory` | Non-test structs with at least `review.boolean_state_fields` (default 3) `bool`/`AtomicBool` fields where at least 2 are mutated after construction |
 | `wildcard-internal-enum-match` | `advisory` | Non-test `match` expressions over workspace-defined non-`#[non_exhaustive]`, non-`*Error` enums (`3..=review.wildcard_enum_max_variants`, default 16) matching ≥ 2 variants and omitting ≥ 1 variant behind an unguarded catch-all arm |
 | `weak-test-assertion` | `advisory` | Test functions (`#[test]`, `#[*::test]`, `#[rstest]`, `#[test_case]`) with no assertions, uninspected `.is_err()` assertions, or tautological assertions |
-| `micro-helper-duplication` | `advisory` | Selected non-test free functions (`3..=7` statements, ≥ 24 normalized tokens, outside `function-similarity`) across distinct modules with identical normalized syntax sequences |
+| `micro-helper-duplication` | `advisory` | Selected non-test free functions (`3..=7` statements at any depth, ≥ 24 normalized tokens, outside `function-similarity`) across distinct modules with identical normalized syntax sequences |
 
 ### Assertion helpers in other modules
 

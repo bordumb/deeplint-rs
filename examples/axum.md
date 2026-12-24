@@ -62,7 +62,7 @@ The rule can be broken. Take a handler on `/{*path}` that passes its request to 
 
 ## Repeated code
 
-No rule in this theme reported anything. All three problems were found by reading.
+No rule in this theme reported anything in this scan. All three problems were found by reading. The rules have since been corrected, and now report two of the three copied helpers in problem 5.
 
 ### 4. Pattern compared with a real path: some typed paths never match
 
@@ -221,7 +221,7 @@ Two smaller slips, both found by reading:
 
 - **Problems and findings are different counts.** The 6 "fix" findings lead to problems 1, 3, 7, 8 and 9. Problems 2, 4, 5, 6 and 10 were found while reading.
 - **Opened:** the code or manifest line behind every finding. For the import cycles and hubs, only the import lines were read. The rest of the code was not reviewed.
-- **No findings:** Repeated code, Safety and concurrency, and Growth. The scan was partial, and it also missed the copies in problem 5, so this proves little.
+- **No findings:** Repeated code, Safety and concurrency, and Growth. The scan was partial, and it also missed the copies in problem 5, so this proves little. The corrected rules now report eight pairs of repeated code with the same features. They were not reviewed for this report, and its counts are from the original scan.
 - **Not checked:** Boundaries and IO. Those rules need a `deeplint.toml`, and the project has none.
 - **Not analyzed:** code created by 64 module-level macro calls, such as `define_rejection!` and `all_the_tuples!`. Other targets and the `examples/` workspace were not scanned either.
 - **Not confirmed by running:** the behaviour in problems 1, 2, 4, 5, 6 and 9. A short test for each would settle it. The diagrams were not rendered.

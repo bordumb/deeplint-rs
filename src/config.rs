@@ -345,7 +345,7 @@ pub const RULES: &[RuleSpec] = &[
         Severity::Advisory,
         "selected production functions",
         "An agent can independently rebuild logic it did not know existed.",
-        "Two substantial bodies retain the same structure after local renaming.",
+        "Two bodies of at least 8 statements, counted inside loops and branches too, retain the same structure after local renaming.",
         "A shared match shape with different operations is not enough.",
         "Compare callers and tests, then choose one owner when behavior is shared.",
         "Independent replay and distinct boundary contracts can justify duplication."

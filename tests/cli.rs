@@ -329,6 +329,72 @@ fn similarity_includes_production_binary_functions() {
     assert_eq!(findings(&records, "function-similarity").len(), 1);
 }
 
+/// Scans bytes in one loop. `guard` adds a variable and a check that only one copy has.
+fn nested_scanner(name: &str, guard: &str) -> String {
+    format!(
+        r#"pub fn {name}(input: &[u8]) -> Result<usize, String> {{
+    let mut depth = 0;
+    for (at, byte) in input.iter().enumerate() {{
+        {guard}
+        let opens = *byte == b'[';
+        let closes = *byte == b']';
+        if opens {{
+            depth += 1;
+            if depth > 64 {{
+                return Err(format!("too deep at {{at}}"));
+            }}
+        }}
+        if closes {{
+            if depth == 0 {{
+                return Err(format!("unexpected end at {{at}}"));
+            }}
+            depth -= 1;
+        }}
+        let unknown = !opens && !closes && !byte.is_ascii_whitespace();
+        if unknown {{
+            return Err(format!("unknown byte at {{at}}"));
+        }}
+    }}
+    Ok(depth)
+}}
+"#
+    )
+}
+
+#[test]
+fn similarity_counts_statements_inside_blocks() {
+    let source = nested_scanner("skip", "")
+        + &nested_scanner("skip_raw", "let limit = 9; if at > limit { break; }");
+    let fixture = project(&source, "");
+    let (_, records) = run(fixture.path());
+    let matches = findings(&records, "function-similarity");
+    assert_eq!(matches.len(), 1, "one big loop hides the copy");
+    let evidence = &matches[0]["evidence"];
+    let score = evidence["score"].as_f64().unwrap();
+    assert!((0.85..1.0).contains(&score), "{score}");
+    // The strongest ranges are the checks inside the loop, not the lines around it.
+    let ranges = evidence["matching_statements"].as_array().unwrap();
+    let lines: Vec<(u64, u64)> = ranges
+        .iter()
+        .map(|range| {
+            let line = |key: &str| range[key].as_u64().unwrap();
+            (line("left_start_line"), line("left_end_line"))
+        })
+        .collect();
+    assert_eq!(lines, vec![(13, 18), (7, 12)]);
+}
+
+#[test]
+fn small_nested_functions_are_not_similarity_candidates() {
+    let body = "if input > 1 { let next = input + 1; if next > 5 { return next * 3; } } input";
+    let source = format!(
+        "pub fn alpha(input: u64) -> u64 {{ {body} }}\npub fn beta(input: u64) -> u64 {{ {body} }}\n"
+    );
+    let fixture = project(&source, "");
+    let (_, records) = run(fixture.path());
+    assert!(findings(&records, "function-similarity").is_empty());
+}
+
 #[test]
 fn independent_similarity_pair_exempts_only_that_pair() {
     let body = "let a = input + 1; let b = a * 2; let c = b + 3; let d = c * 4; let e = d + 5; let f = e * 6; let g = f + 7; g * 8";

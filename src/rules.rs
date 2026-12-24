@@ -3,8 +3,8 @@ use crate::config::Config;
 use crate::model::{Context, Finding, Function, Import, StructureSnapshot};
 use crate::rules_common::{
     Edge, FunctionMap, ImportScopes, emit, is_exempt_similarity_pair, module_display,
-    module_target, normalized, normalized_bindings, own_statements, prefix, resolve_path,
-    resolved_call, span_site, token_sequence, unique_functions,
+    module_target, nested_statements, normalized, normalized_bindings, own_statements, prefix,
+    renumbered, resolve_path, resolved_call, span_site, token_sequence, unique_functions,
 };
 use crate::rules_extended;
 use crate::rules_guardrails::evaluate_guardrails;
@@ -1306,6 +1306,9 @@ fn lifecycle_pair(
     Some((value.value(), literal.span().start().line))
 }
 
+/// Smaller functions belong to `micro-helper-duplication`.
+const SIMILARITY_STATEMENTS: usize = 8;
+
 type SimilarityCandidate<'a> = (&'a Function, Vec<String>);
 type SimilarityMatch<'a> = (f64, &'a Function, &'a Function);
 
@@ -1313,7 +1316,9 @@ fn similarity_candidates(inv: &Inventory) -> Vec<SimilarityCandidate<'_>> {
     inv.functions
         .iter()
         .filter(|function| {
-            function.selected && !function.is_test && own_statements(function).len() >= 8
+            function.selected
+                && !function.is_test
+                && nested_statements(function).len() >= SIMILARITY_STATEMENTS
         })
         .map(|function| (function, normalized(function)))
         .filter(|(_, tokens)| tokens.len() >= 30)
@@ -1325,7 +1330,7 @@ fn candidate_pairs(candidates: &[SimilarityCandidate<'_>]) -> BTreeSet<(usize, u
     for (position, (_, tokens)) in candidates.iter().enumerate() {
         for window in tokens.windows(5) {
             index
-                .entry(window.join("\u{1f}"))
+                .entry(window_key(window))
                 .or_default()
                 .insert(position);
         }
@@ -1413,24 +1418,57 @@ fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec
     emit_similarity_matches(matches, config, context, out);
 }
 
+/// Finds the two longest statements, at any depth, that both functions contain. The second one
+/// never overlaps the first.
 fn matching_statements(left: &Function, right: &Function) -> Vec<Value> {
-    let left_bindings = normalized_bindings(left);
-    let right_bindings = normalized_bindings(right);
-    let mut ranges: Vec<(usize, Value)> = Vec::new();
-    for a in own_statements(left) {
-        let mut a_tokens = Vec::new();
-        token_sequence(a.to_token_stream(), &left_bindings, &mut a_tokens);
-        for b in own_statements(right) {
-            let mut b_tokens = Vec::new();
-            token_sequence(b.to_token_stream(), &right_bindings, &mut b_tokens);
-            if a_tokens == b_tokens {
-                ranges.push((a_tokens.len(), json!({"left_start_line":a.span().start().line,"left_end_line":a.span().end().line,"right_start_line":b.span().start().line,"right_end_line":b.span().end().line})));
-                break;
-            }
+    let left = comparable_statements(left);
+    let mut right = comparable_statements(right);
+    let mut kept: Vec<(LineSpan, LineSpan)> = Vec::new();
+    for (tokens, a) in left {
+        let found = right.iter().position(|(other, b)| {
+            *other == tokens && kept.iter().all(|(x, y)| !a.overlaps(x) && !b.overlaps(y))
+        });
+        if let Some(found) = found {
+            kept.push((a, right.remove(found).1));
+        }
+        if kept.len() == 2 {
+            break;
         }
     }
-    ranges.sort_by(|a, b| b.0.cmp(&a.0));
-    ranges.into_iter().take(2).map(|(_, range)| range).collect()
+    kept.iter()
+        .map(|(a, b)| json!({"left_start_line":a.start.line,"left_end_line":a.end.line,"right_start_line":b.start.line,"right_end_line":b.end.line}))
+        .collect()
+}
+
+struct LineSpan {
+    start: proc_macro2::LineColumn,
+    end: proc_macro2::LineColumn,
+}
+
+impl LineSpan {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+/// Lists a function's statements with their normalized tokens, longest first.
+fn comparable_statements(function: &Function) -> Vec<(Vec<String>, LineSpan)> {
+    let bindings = normalized_bindings(function);
+    let mut statements: Vec<_> = nested_statements(function)
+        .into_iter()
+        .map(|statement| {
+            let mut tokens = Vec::new();
+            token_sequence(statement.to_token_stream(), &bindings, &mut tokens);
+            let span = statement.span();
+            let span = LineSpan {
+                start: span.start(),
+                end: span.end(),
+            };
+            (renumbered(&tokens), span)
+        })
+        .collect();
+    statements.sort_by_key(|(tokens, _)| std::cmp::Reverse(tokens.len()));
+    statements
 }
 
 fn differing_literals(left: &Function, right: &Function) -> Vec<String> {
@@ -1492,14 +1530,18 @@ fn collect_literals(token: TokenTree, out: &mut BTreeSet<String>) {
     }
 }
 
+fn window_key(window: &[String]) -> String {
+    renumbered(window).join("\u{1f}")
+}
+
 fn dice(a: &[String], b: &[String]) -> f64 {
     let mut first: BTreeMap<String, usize> = BTreeMap::new();
     let mut second: BTreeMap<String, usize> = BTreeMap::new();
     for window in a.windows(5) {
-        *first.entry(window.join("\u{1f}")).or_default() += 1;
+        *first.entry(window_key(window)).or_default() += 1;
     }
     for window in b.windows(5) {
-        *second.entry(window.join("\u{1f}")).or_default() += 1;
+        *second.entry(window_key(window)).or_default() += 1;
     }
     let overlap: usize = first
         .iter()

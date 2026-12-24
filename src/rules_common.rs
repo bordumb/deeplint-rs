@@ -414,6 +414,27 @@ pub(crate) fn own_statements(f: &Function) -> Vec<&syn::Stmt> {
         .collect()
 }
 
+/// The statements that count towards a function's size, at every depth of its blocks. A function
+/// whose work sits in one loop is as large as one that lists the same steps at the top.
+pub(crate) fn nested_statements(f: &Function) -> Vec<&syn::Stmt> {
+    let mut nested = NestedStatements(Vec::new());
+    for statement in own_statements(f) {
+        nested.visit_stmt(statement);
+    }
+    nested.0
+}
+
+struct NestedStatements<'a>(Vec<&'a syn::Stmt>);
+impl<'ast> Visit<'ast> for NestedStatements<'ast> {
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        if !matches!(node, syn::Stmt::Item(syn::Item::Fn(_))) {
+            self.0.push(node);
+            syn::visit::visit_stmt(self, node);
+        }
+    }
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+
 struct ClosurePresence(bool);
 impl<'ast> Visit<'ast> for ClosurePresence {
     fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
@@ -422,19 +443,20 @@ impl<'ast> Visit<'ast> for ClosurePresence {
     fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
 }
 
+/// Names parameters and locals by position. The `$` keeps them apart from names in the source.
 pub(crate) fn normalized_bindings(f: &Function) -> BTreeMap<String, String> {
     let mut bindings: BTreeMap<String, String> = f
         .params
         .iter()
         .enumerate()
-        .map(|(i, p)| (p.clone(), format!("param{i}")))
+        .map(|(i, p)| (p.clone(), format!("$param{i}")))
         .collect();
     let mut locals = LocalBindings::default();
     locals.visit_block(&f.body);
     for (position, name) in locals.names.iter().enumerate() {
         bindings
             .entry(name.clone())
-            .or_insert_with(|| format!("local{position}"));
+            .or_insert_with(|| format!("$local{position}"));
     }
     bindings
 }
@@ -449,6 +471,26 @@ impl<'ast> Visit<'ast> for LocalBindings {
     }
     fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
     fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+}
+
+/// Numbers parameters and locals by their first use in this stretch, so that an extra variable
+/// elsewhere in the function does not change it.
+pub(crate) fn renumbered(tokens: &[String]) -> Vec<String> {
+    let mut seen: Vec<&String> = Vec::new();
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if !token.starts_with("$param") && !token.starts_with("$local") {
+            out.push(token.clone());
+            continue;
+        }
+        let known = seen.iter().position(|name| *name == token);
+        let number = known.unwrap_or_else(|| {
+            seen.push(token);
+            seen.len() - 1
+        });
+        out.push(format!("${number}"));
+    }
+    out
 }
 
 pub(crate) fn token_sequence(

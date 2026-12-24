@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::model::{Context, EnumFact, Finding, Function, ReceiverKind, StructFact};
 use crate::rules_common::{
-    ImportScopes, ModuleAliasMap, emit, is_exempt_similarity_pair, normalized, own_statements,
+    ImportScopes, ModuleAliasMap, emit, is_exempt_similarity_pair, nested_statements, normalized,
     prefix, resolve_type_or_call, span_site,
 };
 use crate::source::Inventory;
@@ -610,7 +610,7 @@ fn micro_helper_duplications(
         .iter()
         .filter(|f| is_micro_helper_candidate(f))
     {
-        let stmts = own_statements(f).len();
+        let stmts = nested_statements(f).len();
         if !(3..=7).contains(&stmts) {
             continue;
         }

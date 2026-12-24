@@ -78,7 +78,7 @@ flowchart TB
 
 `RawValue` text is still scanned twice after this change. Only the duplicate code goes away.
 
-- **Evidence:** [`src/de.rs:1102`](https://github.com/serde-rs/json/blob/fb0e0849a5f39efdf2847519d762fd130ec9f290/src/de.rs#L1102) and [`src/de.rs:1295`](https://github.com/serde-rs/json/blob/fb0e0849a5f39efdf2847519d762fd130ec9f290/src/de.rs#L1295). `long-function` and `deep-nesting` flagged both; nesting reaches five levels. I compared the two with `diff`. `function-similarity` did not report the pair.
+- **Evidence:** [`src/de.rs:1102`](https://github.com/serde-rs/json/blob/fb0e0849a5f39efdf2847519d762fd130ec9f290/src/de.rs#L1102) and [`src/de.rs:1295`](https://github.com/serde-rs/json/blob/fb0e0849a5f39efdf2847519d762fd130ec9f290/src/de.rs#L1295). `long-function` and `deep-nesting` flagged both; nesting reaches five levels. I compared the two with `diff`. `function-similarity` missed the pair in this scan, because it did not count statements inside a loop. The rule now does, and reports the pair with a score of 0.93 when `raw_value` is on.
 - **Fix:** move the loop into one private function that takes a "first key" step as a parameter. `ignore_value()` passes a step that does nothing. `ignore_raw_value()` passes the token check.
 - **Why you might leave it:** skipping is a hot path, and the shared version adds a small amount of work per object key. Measure it before merging. The copy may have been chosen to keep a security fix away from the hot path.
 
@@ -163,7 +163,7 @@ Numbers 1, 3, 5 and 6 came from reading, so they are not in this table.
 
 - **Raw counts:** 65 findings with default features, 81 with all features. The second scan counts three places twice, because the float code is also compiled into a test.
 - **Opened:** every flagged place, and most of `de.rs`, `read.rs`, `raw.rs`, `number.rs`, `value/de.rs` and `ser.rs`. I did not read `map.rs`, `macros.rs` or the large float modules in full.
-- **Clean:** Repeated code had no findings from the rules, although reading found two problems. Growth had none, but its rules look for functions named in settings, and there were none.
+- **Clean:** Repeated code had no findings from the rules in this scan, although reading found two problems. The corrected `function-similarity` rule now reports three pairs with all features: the skip scanners in number 2, and two pairs of number constructors in `number.rs`. The counts in this report are from the original scan. Growth had none, but its rules look for functions named in settings, and there were none.
 - **Not checked:** most Boundaries and IO rules, because they need a `deeplint.toml` that describes the intended design.
 - **Not fully analyzed:** both scans ended as `partial`, with 33 and 50 diagnostics. Allowing the project's macros in a scratch copy cut 50 to 38 and changed no finding. The rest concern `fast_arithmetic`, a switch set by `build.rs`, and Miri. Missing findings in the float code prove nothing.
 - **Not run:** nothing was built or executed. Number 1 is read from the code, and the cost in number 2 is not measured. The diagram was not rendered. Links assume this commit is public in `serde-rs/json`.
