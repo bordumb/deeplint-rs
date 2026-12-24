@@ -1,33 +1,59 @@
 # deeplint-rs
 
-deeplint-rs is a Rust CLI for source-backed architecture and maintainability findings in Cargo workspaces. It reports declared dependencies, module uses and cycles, readability signals, lifecycle and error-shape signals, configured hot-path scans, and similar function bodies. Each finding includes a source location, measured evidence and a review question. It does not build or execute the analyzed project.
+deeplint-rs helps you and your AI agent find Rust code that works but will be hard to change, reuse or trust later.
 
-```sh
-cargo install --path .
-deeplint-rs check
-deeplint-rs check crates/shop --format ndjson -n 2
-deeplint-rs explain function-similarity
-deeplint-rs compare baseline.ndjson candidate.ndjson --format ndjson
+The compiler checks that code is valid, and Clippy mostly checks it one piece at a time. deeplint-rs looks at how the pieces fit together: which parts depend on each other, whether the same logic was written twice, whether errors are being hidden, and whether tests check anything. AI agents make this more important, because they can write code that compiles and passes its tests while rebuilding a function you already have or turning bad input into a zero.
+
+It works in two parts. The **linter** reads your code and gives the same findings every time, each with a location and the evidence behind it. It uses no AI. The **skill** is a set of instructions for your agent, covering what a linter cannot decide: whether a finding is worth fixing here, or the code is right as it is. Use deeplint-rs alongside Clippy, not instead of it.
+
+## How to use it
+
+Paste this to your coding agent, from your project's folder:
+
+```text
+Use deeplint-rs to review this Rust project.
+
+1. If it is missing, install it: cargo install --git https://github.com/bordumb/deeplint-rs
+2. Read and follow this skill:
+   https://raw.githubusercontent.com/bordumb/deeplint-rs/main/skills/triage-findings/SKILL.md
+3. Run `deeplint-rs check`, and `deeplint-rs explain RULE` for any rule you don't know.
+4. Tell me what is worth fixing and why, and what you would leave alone.
+   Don't change any code yet.
 ```
 
-Put optional policies and severity overrides in `deeplint.toml` at the Cargo workspace root. See [the initial specification](docs/specs/0001_initial_spec.md#configuration) for the format and rule contracts. The default check analyzes the discovered workspace in one target and feature context. Use `--target`, `--feature` and `--no-default-features` to choose another context. `--jobs` controls concurrent reading of target roots; reporting order remains deterministic.
+To have your agent check its own work, add this to your `AGENTS.md` or `CLAUDE.md`:
 
-Findings are advisory by default except matched dependency-boundary policies, which are errors. A complete run exits 0 without errors or 1 with errors; input or analysis gaps exit 2. Unknown `cfg` expressions, unreadable source and module-level macros produce diagnostics rather than unsupported claims.
-
-```sh
-cargo test
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo build --release
+```text
+Before finishing a Rust change:
+- Run `deeplint-rs similar --base main`. If an existing function already does the job, use it.
+- Run `deeplint-rs check` and look at the findings in the code you changed.
+Findings are questions, not orders. If the code is right as it is, say why and leave it.
 ```
 
-See [AGENTS.md](AGENTS.md) for contributor conventions.
+## How it helps
 
-See [Spec 0002](docs/specs/0002_comparison_and_boundary_signals.md) for revision comparison, configured committed-outcome and history-path rules, and independent similarity pairs. `compare --move OLD=NEW` pairs a symbol whose module changed; it requires complete reports from the same analysis context. The two source rules require explicit policy entries because the analyzer cannot infer commit meaning or full-history work from syntax alone.
+| Problem | What deeplint-rs looks for | Why it matters |
+| --- | --- | --- |
+| **Repeated code** | Functions that closely match another one, and existing functions a change may have rebuilt | A fix made in one copy is easily missed in the other |
+| **Hidden errors** | Bad input that becomes a default value or is silently dropped, and libraries that panic on it | Wrong data looks real, and callers cannot respond |
+| **Tangled structure** | Modules that depend on each other in a loop, or that everything depends on | A small change spreads further than it should |
+| **Broken boundaries** | Dependencies you have ruled out, such as business logic importing the database layer | The design you chose stays in place as the code grows |
+| **Types that allow mistakes** | Status kept in several true/false fields, or public fields that skip a type's own checks | Combinations that should be impossible can happen |
+| **Weak tests** | Tests with no checks, or checks that can never fail | A passing test may prove nothing |
 
-See [Spec 0003](docs/specs/0003_architecture_and_rust_signals.md) for allowlist layering policies, transitive crate dependency checks, module coupling hubs, boundary type leakage, ambient global state, invariant-bypassing `pub` fields, visibility/facade/wildcard hygiene, non-additive features, workspace dependency drift, opaque library errors, library panic surface, discarded effect results, `unsafe` containment, blocking-in-async and general call-path policies, kitchen-sink traits, test-isolation hazards, and structural deltas in `compare`.
+For example, this compiles and looks harmless:
 
-See [Spec 0004](docs/specs/0004_behavioral_and_test_quality_signals.md) for anti-slop signals: boolean flag state machines (`boolean-state-machine`), catch-all wildcard matches on workspace enums (`wildcard-internal-enum-match`), hollow/opaque-error/tautological tests (`weak-test-assertion`), and cross-module micro-helper clones (`micro-helper-duplication`).
+```rust
+let price = text.parse().unwrap_or(0.0);
+```
+
+If the text is damaged, the price becomes zero, and nothing later can tell that from a real zero. deeplint-rs points to the line and asks whether that was intended.
+
+### Good to know
+
+- **Findings are advice by default.** Only boundaries you define yourself count as errors and fail the check. [Set up your own boundaries](docs/configuring_deeplint.md).
+- **It can be wrong.** It reads code without running it, so some findings will not apply and some problems will be missed.
+- **It does not change your code.** Your agent proposes, and you decide.
 
 ## License
 
