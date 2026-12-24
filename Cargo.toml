@@ -2,7 +2,15 @@
 name = "deeplint-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Architecture and maintainability linter for Rust workspaces, with built-in guides for AI agents"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/bordumb/deeplint-rs"
+readme = "README.md"
+keywords = ["lint", "architecture", "static-analysis", "code-review", "cli"]
+categories = ["development-tools", "command-line-utilities"]
+# The tests are left out because some of them read `examples/`.
+include = ["/src", "/skills", "/build.rs", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [workspace]
 resolver = "3"

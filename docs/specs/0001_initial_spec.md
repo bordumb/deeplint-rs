@@ -6,7 +6,7 @@ deeplint-rs is a Rust command-line tool that gives coding agents source evidence
 
 This is a Rust design, not a translation of deeplint-py's Python checks. Cargo package dependencies, Rust module paths, re-exports, conditional compilation and macros determine what a source-level conclusion can mean. The first release reports declared structure and bounded source-level maintainability signals only. Runtime calls, test coverage, dead code and health scores require a separately specified observation contract.
 
-Design inputs include `capgate/AGENTS.md` and `capgate/docs/specs/0011_refactoring_rules.md`. They describe costly failures involving partial results after committed actions, repeated history scans, stringly typed lifecycle state, error-string transport, duplicated decisions, shallow wrappers and tests that cannot run independently. The rules below aim to point a reviewer to evidence without claiming that syntax alone proves a transaction safe or a refactor correct.
+Design inputs include the refactoring rules of a production Rust service. They describe costly failures involving partial results after committed actions, repeated history scans, stringly typed lifecycle state, error-string transport, duplicated decisions, shallow wrappers and tests that cannot run independently. The rules below aim to point a reviewer to evidence without claiming that syntax alone proves a transaction safe or a refactor correct.
 
 ## Acceptance criteria
 
@@ -131,9 +131,9 @@ Use a Rust workspace for the binary, source and Cargo adapters, pure analysis li
 
 Start implementation with installed-binary fixtures for the acceptance cases. Run `cargo test`, `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`. Build the release binary and exercise its text and NDJSON output on a disposable workspace. Document any source constructs that remain unavailable and verify their diagnostics rather than silently skipping them.
 
-## Capgate-derived follow-on contracts
+## Follow-on contracts from field experience
 
-The first release's source checks cover useful signals, but the highest-cost Capgate failures need evidence beyond one syntax tree. Specify and implement these as separate rule families with positive and counterexample fixtures before claiming them in reports:
+The first release's source checks cover useful signals, but the highest-cost failures seen in the field need evidence beyond one syntax tree. Specify and implement these as separate rule families with positive and counterexample fixtures before claiming them in reports:
 
 | Failure mode | Evidence a later rule needs | Required counterexample or limit |
 | --- | --- | --- |
