@@ -1237,7 +1237,13 @@ fn lifecycle_pair(
 /// Smaller functions belong to `micro-helper-duplication`.
 const SIMILARITY_STATEMENTS: usize = 8;
 
-type SimilarityCandidate<'a> = (&'a Function, Vec<String>);
+struct SimilarityCandidate<'a> {
+    function: &'a Function,
+    token_count: usize,
+    /// How often each run of five tokens occurs.
+    windows: BTreeMap<String, usize>,
+}
+
 type SimilarityMatch<'a> = (f64, &'a Function, &'a Function);
 
 fn similarity_candidates(inv: &Inventory) -> Vec<SimilarityCandidate<'_>> {
@@ -1251,17 +1257,19 @@ fn similarity_candidates(inv: &Inventory) -> Vec<SimilarityCandidate<'_>> {
         })
         .map(|function| (function, normalized(function)))
         .filter(|(_, tokens)| tokens.len() >= 30)
+        .map(|(function, tokens)| SimilarityCandidate {
+            function,
+            token_count: tokens.len(),
+            windows: window_counts(&tokens),
+        })
         .collect()
 }
 
 fn candidate_pairs(candidates: &[SimilarityCandidate<'_>]) -> BTreeSet<(usize, usize)> {
-    let mut index: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    for (position, (_, tokens)) in candidates.iter().enumerate() {
-        for window in tokens.windows(5) {
-            index
-                .entry(window_key(window))
-                .or_default()
-                .insert(position);
+    let mut index: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (position, candidate) in candidates.iter().enumerate() {
+        for window in candidate.windows.keys() {
+            index.entry(window).or_default().insert(position);
         }
     }
     let mut pairs = BTreeSet::new();
@@ -1282,18 +1290,18 @@ fn scored_pairs<'a>(
 ) -> Vec<SimilarityMatch<'a>> {
     let mut matches = Vec::new();
     for (left, right) in pairs {
-        let (a_function, a) = &candidates[left];
-        let (b_function, b) = &candidates[right];
-        if is_exempt_similarity_pair(&a_function.name, &b_function.name, config) {
+        let (a, b) = (&candidates[left], &candidates[right]);
+        if is_exempt_similarity_pair(&a.function.name, &b.function.name, config) {
             continue;
         }
-        let ratio = a.len().min(b.len()) as f64 / a.len().max(b.len()) as f64;
+        let ratio =
+            a.token_count.min(b.token_count) as f64 / a.token_count.max(b.token_count) as f64;
         if ratio < 0.75 {
             continue;
         }
-        let score = dice(a, b);
+        let score = dice(&a.windows, &b.windows);
         if score >= 0.85 {
-            matches.push((score, *a_function, *b_function));
+            matches.push((score, a.function, b.function));
         }
     }
     matches.sort_by(|a, b| {
@@ -1470,18 +1478,19 @@ fn window_key(window: &[String]) -> String {
     renumbered(window).join("\u{1f}")
 }
 
-fn dice(a: &[String], b: &[String]) -> f64 {
-    let mut first: BTreeMap<String, usize> = BTreeMap::new();
-    let mut second: BTreeMap<String, usize> = BTreeMap::new();
-    for window in a.windows(5) {
-        *first.entry(window_key(window)).or_default() += 1;
+fn window_counts(tokens: &[String]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for window in tokens.windows(5) {
+        *counts.entry(window_key(window)).or_default() += 1;
     }
-    for window in b.windows(5) {
-        *second.entry(window_key(window)).or_default() += 1;
-    }
-    let overlap: usize = first
+    counts
+}
+
+fn dice(a: &BTreeMap<String, usize>, b: &BTreeMap<String, usize>) -> f64 {
+    let overlap: usize = a
         .iter()
-        .map(|(key, count)| count.min(second.get(key).unwrap_or(&0)))
+        .map(|(key, count)| count.min(b.get(key).unwrap_or(&0)))
         .sum();
-    2.0 * overlap as f64 / (a.len() + b.len() - 8) as f64
+    let total: usize = a.values().chain(b.values()).sum();
+    2.0 * overlap as f64 / total as f64
 }

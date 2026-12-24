@@ -4,7 +4,9 @@ use crate::model::WeakTestFact;
 use crate::source_facts::{self as facts, FactContext};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use syn::visit::Visit;
 
 /// Bounds import resolution so that self-referential aliases cannot grow without limit.
@@ -19,6 +21,105 @@ pub(crate) struct TestHelperIndex {
     /// Names of asserting macros, with a trailing `!`. Macro names have no module path here.
     asserting_macros: BTreeSet<String>,
     pending: Vec<(WeakTestFact, CallRefs)>,
+}
+
+/// Remembers resolved paths. Many bodies name the same path, and following it through nested
+/// globs is slow. The index must not change while this exists.
+struct Resolver<'a> {
+    index: &'a TestHelperIndex,
+    resolved: RefCell<HashMap<String, Rc<BTreeSet<String>>>>,
+}
+
+impl Resolver<'_> {
+    fn resolve(&self, path: &str) -> Rc<BTreeSet<String>> {
+        if let Some(found) = self.resolved.borrow().get(path) {
+            return Rc::clone(found);
+        }
+        let found = Rc::new(self.index.resolve(path));
+        self.resolved
+            .borrow_mut()
+            .insert(path.to_string(), Rc::clone(&found));
+        found
+    }
+
+    fn signatures(&self) -> Signatures {
+        let mut signatures = Signatures::default();
+        for helper in &self.index.helpers {
+            let containers = if helper.is_associated {
+                self.resolve(&helper.container)
+            } else {
+                Rc::new(BTreeSet::from([helper.container.clone()]))
+            };
+            let names: Vec<String> = containers
+                .iter()
+                .map(|container| format!("{container}::{}", helper.name))
+                .collect();
+            let returns: Vec<_> = helper.returns.iter().map(|p| self.resolve(p)).collect();
+            if !returns.is_empty() {
+                for name in &names {
+                    let known = signatures.returns.entry(name.clone()).or_default();
+                    known.extend(returns.iter().cloned());
+                }
+            }
+            signatures.names.push(names);
+            if helper.is_associated {
+                signatures.types.extend(containers.iter().cloned());
+            }
+        }
+        signatures
+    }
+
+    /// Collects helpers that assert directly or through other helpers.
+    fn asserting_functions(&self, signatures: &Signatures) -> HashSet<String> {
+        let mut callers: HashMap<String, Vec<&[String]>> = HashMap::new();
+        let mut waiting: Vec<String> = self.index.asserting_macros.iter().cloned().collect();
+        for (helper, names) in self.index.helpers.iter().zip(&signatures.names) {
+            if helper.asserts {
+                waiting.extend(names.iter().cloned());
+                continue;
+            }
+            for target in self.call_targets(&helper.calls, signatures) {
+                callers.entry(target).or_default().push(names);
+            }
+        }
+        let mut asserting = HashSet::new();
+        while let Some(name) = waiting.pop() {
+            // Taking the callers out means that each one is followed only once.
+            for names in callers.remove(&name).into_iter().flatten() {
+                waiting.extend(names.iter().cloned());
+            }
+            asserting.insert(name);
+        }
+        asserting
+    }
+
+    /// Lists functions a body may call. A method counts only when the body names, or obtains
+    /// from a helper, a type that could own it, so a shared method name alone proves nothing.
+    fn call_targets(&self, calls: &CallRefs, signatures: &Signatures) -> HashSet<String> {
+        let mut targets = HashSet::new();
+        for path in &calls.paths {
+            targets.extend(self.resolve(path).iter().cloned());
+        }
+        let mut owners: HashSet<&str> = HashSet::new();
+        let mut followed = HashSet::new();
+        for path in &targets {
+            for returned in signatures.returns.get(path).into_iter().flatten() {
+                if followed.insert(Rc::as_ptr(returned)) {
+                    owners.extend(returned.iter().map(String::as_str));
+                }
+            }
+            owners.insert(path);
+            owners.extend(path.rsplit_once("::").map(|(parent, _)| parent));
+        }
+        let methods: Vec<String> = owners
+            .into_iter()
+            .filter(|owner| signatures.types.contains(*owner))
+            .flat_map(|owner| calls.methods.iter().map(move |m| format!("{owner}::{m}")))
+            .collect();
+        targets.extend(methods);
+        targets.extend(calls.macros.iter().cloned());
+        targets
+    }
 }
 
 #[derive(Default)]
@@ -43,7 +144,8 @@ struct Signatures {
     /// Full paths of each helper, in the order of `TestHelperIndex::helpers`.
     names: Vec<Vec<String>>,
     types: BTreeSet<String>,
-    returns: BTreeMap<String, BTreeSet<String>>,
+    /// Candidate paths of the types that each function returns.
+    returns: HashMap<String, Vec<Rc<BTreeSet<String>>>>,
 }
 
 /// Absolute but unresolved paths named in a body, and the methods and macros it calls.
@@ -123,13 +225,18 @@ impl TestHelperIndex {
         if self.pending.is_empty() {
             return Vec::new();
         }
-        let signatures = self.signatures();
-        let asserting = self.asserting_functions(&signatures);
+        let resolver = Resolver {
+            index: &self,
+            resolved: RefCell::default(),
+        };
+        let signatures = resolver.signatures();
+        let asserting = resolver.asserting_functions(&signatures);
         let hollow: Vec<bool> = self
             .pending
             .iter()
             .map(|(_, calls)| {
-                self.call_targets(calls, &signatures)
+                resolver
+                    .call_targets(calls, &signatures)
                     .is_disjoint(&asserting)
             })
             .collect();
@@ -140,89 +247,16 @@ impl TestHelperIndex {
             .collect()
     }
 
-    fn signatures(&self) -> Signatures {
-        let mut signatures = Signatures::default();
-        for helper in &self.helpers {
-            let containers = if helper.is_associated {
-                self.resolve(&helper.container)
-            } else {
-                BTreeSet::from([helper.container.clone()])
-            };
-            let names: Vec<String> = containers
-                .iter()
-                .map(|container| format!("{container}::{}", helper.name))
-                .collect();
-            for name in &names {
-                signatures
-                    .returns
-                    .entry(name.clone())
-                    .or_default()
-                    .extend(helper.returns.iter().flat_map(|path| self.resolve(path)));
-            }
-            signatures.names.push(names);
-            if helper.is_associated {
-                signatures.types.extend(containers);
-            }
-        }
-        signatures
-    }
-
-    /// Collects helpers that assert directly or through other helpers.
-    fn asserting_functions(&self, signatures: &Signatures) -> BTreeSet<String> {
-        let mut asserting = self.asserting_macros.clone();
-        let mut undecided = Vec::new();
-        for (helper, names) in self.helpers.iter().zip(&signatures.names) {
-            if helper.asserts {
-                asserting.extend(names.iter().cloned());
-            } else {
-                undecided.push((names, self.call_targets(&helper.calls, signatures)));
-            }
-        }
-        loop {
-            let before = undecided.len();
-            undecided.retain(|(names, targets)| {
-                let hollow = targets.is_disjoint(&asserting);
-                if !hollow {
-                    asserting.extend(names.iter().cloned());
-                }
-                hollow
-            });
-            if undecided.len() == before {
-                return asserting;
-            }
-        }
-    }
-
-    /// Lists functions a body may call. A method counts only when the body names, or obtains
-    /// from a helper, a type that could own it, so a shared method name alone proves nothing.
-    fn call_targets(&self, calls: &CallRefs, signatures: &Signatures) -> BTreeSet<String> {
-        let mut targets: BTreeSet<String> =
-            calls.paths.iter().flat_map(|p| self.resolve(p)).collect();
-        let mut owners = BTreeSet::new();
-        for path in &targets {
-            owners.extend(signatures.returns.get(path).into_iter().flatten().cloned());
-            owners.insert(path.clone());
-            if let Some((parent, _)) = path.rsplit_once("::") {
-                owners.insert(parent.to_string());
-            }
-        }
-        for owner in owners
-            .iter()
-            .filter(|owner| signatures.types.contains(*owner))
-        {
-            targets.extend(calls.methods.iter().map(|m| format!("{owner}::{m}")));
-        }
-        targets.extend(calls.macros.iter().cloned());
-        targets
-    }
-
     /// Follows aliases, re-exports and globs. The result includes every candidate path. A module
     /// or helper function defined at a path shadows whatever a glob would import there.
     fn resolve(&self, path: &str) -> BTreeSet<String> {
         let mut seen = BTreeSet::new();
         let mut queue = vec![path.to_string()];
         while let Some(path) = queue.pop() {
-            if seen.len() >= MAX_RESOLUTION_STEPS || seen.contains(&path) {
+            if seen.len() >= MAX_RESOLUTION_STEPS {
+                break;
+            }
+            if seen.contains(&path) {
                 continue;
             }
             for (split, _) in path.match_indices("::") {
