@@ -129,10 +129,10 @@ struct Check<'a> {
 impl Check<'_> {
     fn is_checked(&self, module: &str, owner: &str) -> bool {
         let policy = self.policy;
-        let within = |paths: &[String]| paths.iter().any(|path| prefix(path, module, "::"));
-        let excepted = policy.exceptions.iter().any(|exception| {
-            prefix(&exception.within, module, "::") || prefix(&exception.within, owner, "::")
-        });
+        let covers = |path: &str| prefix(path, module, "::") || prefix(path, owner, "::");
+        let within = |paths: &[String]| paths.iter().any(|path| covers(path));
+        let mut exceptions = policy.exceptions.iter();
+        let excepted = exceptions.any(|exception| covers(&exception.within));
         (policy.modules.is_empty() || within(&policy.modules))
             && !within(&policy.only_in)
             && !excepted

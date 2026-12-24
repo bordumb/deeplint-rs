@@ -119,21 +119,34 @@ impl ImportScopes {
         };
         for import in inv.imports.iter().filter(|item| item.module_level) {
             if let Some(namespace) = import.raw.strip_suffix("::*") {
+                let destination = scopes.absolute(&import.from, namespace);
                 scopes
                     .globs
                     .entry(import.from.clone())
                     .or_default()
-                    .insert(absolute_import(&import.from, namespace));
+                    .insert(destination);
             } else if let Some(alias) = &import.alias {
+                let destination = scopes.absolute(&import.from, &import.raw);
                 scopes
                     .named
                     .entry((import.from.clone(), alias.clone()))
                     .or_default()
-                    .insert(absolute_import(&import.from, &import.raw));
+                    .insert(destination);
             }
         }
         scopes
     }
+
+    /// A path as written in `module`. It may start with another workspace
+    /// crate, unless the module has a child of that name.
+    fn absolute(&self, module: &str, raw: &str) -> String {
+        let head = raw.split("::").next().unwrap_or(raw);
+        if self.modules.contains(head) && !self.modules.contains(&format!("{module}::{head}")) {
+            return raw.to_string();
+        }
+        absolute_import(module, raw)
+    }
+
     pub(crate) fn has_glob(&self, module: &str) -> bool {
         self.globs.contains_key(module)
     }
@@ -258,16 +271,7 @@ pub(crate) fn resolved_call(
     functions: &BTreeMap<&str, &Function>,
     imports: &ImportScopes,
 ) -> Option<String> {
-    let parts: Vec<&str> = module.split("::").collect();
-    let path = if let Some(rest) = raw.strip_prefix("crate::") {
-        format!("{}::{rest}", parts.first()?)
-    } else if raw.starts_with("self::") || raw.starts_with("super::") {
-        absolute_import(module, raw)
-    } else if raw.starts_with(&format!("{}::", parts.first()?)) {
-        raw.to_string()
-    } else {
-        format!("{module}::{raw}")
-    };
+    let path = imports.absolute(module, raw);
     let mut seen = BTreeSet::new();
     let mut matches = BTreeSet::new();
     resolve_imported_path(&path, functions, imports, &mut seen, &mut matches);

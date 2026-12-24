@@ -4,7 +4,7 @@ deeplint-rs helps you and your AI agent find Rust code that works but will be ha
 
 The compiler checks that code is valid, and Clippy mostly checks it one piece at a time. deeplint-rs looks at how the pieces fit together: which parts depend on each other, whether the same logic was written twice, whether errors are being hidden, and whether tests check anything. AI agents make this more important, because they can write code that compiles and passes its tests while rebuilding a function you already have or turning bad input into a zero.
 
-It works in two parts. The **linter** reads your code and gives the same findings every time, each with a location and the evidence behind it. It uses no AI. The **skill** is a set of instructions for your agent, covering what a linter cannot decide: whether a finding is worth fixing here, or the code is right as it is. Use deeplint-rs alongside Clippy, not instead of it.
+It works in two parts. The **linter** reads your code and gives the same findings every time, each with a location and the evidence behind it. It uses no AI. The **skills** are instructions for your agent, covering what a linter cannot decide: whether a finding is worth fixing here, and which design rules your project should have. They are built into the program, so your agent can read them offline. Use deeplint-rs alongside Clippy, not instead of it.
 
 ## How to use it
 
@@ -14,8 +14,7 @@ Paste this to your coding agent, from your project's folder:
 Use deeplint-rs to review this Rust project.
 
 1. If it is missing, install it: cargo install --git https://github.com/bordumb/deeplint-rs
-2. Read and follow this skill:
-   https://raw.githubusercontent.com/bordumb/deeplint-rs/main/skills/triage-findings/SKILL.md
+2. Run `deeplint-rs skills triage-findings`, and follow what it says.
 3. Run `deeplint-rs check`, and `deeplint-rs explain RULE` for any rule you don't know.
 4. Tell me what is worth fixing and why, and what you would leave alone.
    Don't change any code yet.
@@ -54,7 +53,7 @@ If the text is damaged, the price becomes zero, and nothing later can tell that 
 
 ### Good to know
 
-- **Findings are advice by default.** Only boundaries you define yourself count as errors and fail the check. [Set up your own boundaries](docs/configuring_deeplint.md).
+- **Findings are advice by default.** Only boundaries you define yourself count as errors and fail the check. Ask your agent to run `deeplint-rs skills configure-rules` and set them up with you, or [read the guide yourself](skills/configure-rules/SKILL.md).
 - **It can be wrong.** It reads code without running it, so some findings will not apply and some problems will be missed.
 - **It does not change your code.** Your agent proposes, and you decide.
 

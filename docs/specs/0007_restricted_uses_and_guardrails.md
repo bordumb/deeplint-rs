@@ -15,11 +15,11 @@ Defaults to `error` and applies only to `[[restricted_uses]]`.
 | Code outside the owners uses a restricted path through an import, alias, inline path, function name, type or re-export. | One finding per owner and entry, with every place under `uses`, and the configured `reason` in the message. |
 | A restricted trait method or inherent method is called on a field, parameter or local whose type is written. | A finding that names the method. |
 | An entry starts with a dot, such as `.sign_with_rng`. | Any method of that name is reported, whatever its type. |
-| The use is in an `only_in` module, a test, an exception, the module that defines the item, or outside `modules`. | No finding. |
+| The use is in an `only_in` module, type or function, a test, an exception, the module that defines the item, or outside `modules`. | No finding. |
 | The item arrives through a re-export of a module that the policy does not check, and that module does not contain the item. | No finding: that module is an approved facade. |
 | A value whose type comes from a restricted module has a method called on it. | No finding unless the method itself is listed. |
 | `reason` is blank, there is neither `only_in` nor `modules`, or an exception has no reason. | `invalid-policy` and exit 2. |
-| A module or a workspace item in the policy does not exist. | `unknown-module` or `unknown-restricted-use`, and exit 2. |
+| A module, exception or workspace item in the policy does not exist. | `unknown-module` or `unknown-restricted-use`, and exit 2. |
 | The crate is built only as a `cdylib` or `staticlib`. | It is scanned like any library. |
 
 ### `disabled-guardrail`

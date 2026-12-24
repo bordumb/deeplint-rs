@@ -176,6 +176,10 @@ fn a_policy_that_cannot_work_is_a_configuration_problem() {
             "uses = [\"std::fs\"]\nmodules = [\"fixture::skd\"]\nreason = \"why\"",
         ),
         (
+            "unknown-module",
+            "uses = [\"std::fs\"]\nmodules = [\"fixture::sdk\"]\nreason = \"why\"\nexceptions = [{ in = \"fixture::sdk::svae\", reason = \"why\" }]",
+        ),
+        (
             "unknown-restricted-use",
             "uses = [\"fixture::sdk::svae\"]\nmodules = [\"fixture\"]\nreason = \"why\"",
         ),

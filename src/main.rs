@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use config::{Config, RULES, RestrictedUsePolicy};
 use deeplint_rs::source_guardrails::read_guardrails;
-use deeplint_rs::{compare, config, model, rules, similar, source};
+use deeplint_rs::{compare, config, model, rules, similar, skills, source};
 use model::{Context, Diagnostic, StructureSnapshot};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -10,39 +10,67 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "deeplint-rs",
     version,
-    about = "Rust architecture and maintainability findings"
+    about = "Finds Rust code that works but will be hard to change, reuse or trust later",
+    after_help = START
 )]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 
+const START: &str = "\
+Where to start:
+  1. deeplint-rs check                     scan the workspace in this folder
+  2. deeplint-rs skills triage-findings    decide which findings are worth fixing
+  3. deeplint-rs skills configure-rules    make the project's own design rules part of the check
+
+Findings are questions, not orders. The guides are built in and work offline.
+Exit status: 0 no errors, 1 a rule set to error was broken, 2 the scan was incomplete or the command failed.";
+
 #[derive(Subcommand)]
 enum Command {
+    /// Scan a Cargo workspace and report findings
     Check {
+        /// Files or folders to report on; the whole workspace by default
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// ndjson has the evidence behind each finding
         #[arg(long, default_value = "text", value_parser = ["text", "ndjson"])]
         format: String,
+        /// Files to read at the same time
         #[arg(short = 'n', long, default_value_t = 1)]
         jobs: usize,
+        /// Target triple to analyze; this computer's by default
         #[arg(long)]
         target: Option<String>,
+        /// Cargo feature to turn on; repeat for more
         #[arg(long = "feature")]
         features: Vec<String>,
+        /// Leave out the default Cargo features
         #[arg(long)]
         no_default_features: bool,
     },
+    /// Describe one rule, or list all rules
     Explain {
-        rule: String,
+        /// Rule name, such as silent-fallback
+        rule: Option<String>,
     },
+    /// Show what changed between two saved ndjson reports
     Compare {
+        /// Report from before the change
         base: PathBuf,
+        /// Report from after the change
         candidate: PathBuf,
         #[arg(long, default_value = "text", value_parser = ["text", "ndjson"])]
         format: String,
+        /// A renamed function or module, as OLD=NEW; repeat for more
         #[arg(long = "move")]
         moves: Vec<String>,
+    },
+    /// Read the built-in guides, or list them
+    Skills {
+        /// Guide name, such as configure-rules or configure-rules/sans-io
+        name: Option<String>,
     },
     /// List existing functions that a change may have rebuilt
     Similar {
@@ -74,7 +102,8 @@ struct Summary<'a> {
 fn main() {
     let cli = Cli::parse();
     let exit = match cli.command {
-        Command::Explain { rule } => explain(&rule),
+        Command::Explain { rule } => explain(rule.as_deref()),
+        Command::Skills { name } => skills::run(name.as_deref()),
         Command::Compare {
             base,
             candidate,
@@ -105,23 +134,33 @@ fn main() {
     std::process::exit(exit);
 }
 
-fn explain(rule: &str) -> i32 {
-    if let Some(spec) = RULES.iter().find(|entry| entry.id == rule) {
-        println!(
-            "{rule}\nDefault: {}\nScope: {}\nRationale: {}\nPositive: {}\nCounterexample: {}\nImprovement: {}\nLimit: {}",
-            spec.default.as_str(),
-            spec.scope,
-            spec.rationale,
-            spec.positive,
-            spec.counterexample,
-            spec.improvement,
-            spec.limit
-        );
-        0
-    } else {
-        eprintln!("unknown rule: {rule}");
-        2
+fn explain(rule: Option<&str>) -> i32 {
+    let Some(rule) = rule else {
+        println!("Read one with `deeplint-rs explain RULE`.\n");
+        for spec in RULES {
+            let severity = spec.default.as_str();
+            println!("{} ({severity})\n    {}", spec.id, spec.positive);
+        }
+        return 0;
+    };
+    let Some(spec) = RULES.iter().find(|entry| entry.id == rule) else {
+        eprintln!("unknown rule: {rule}. Run `deeplint-rs explain` to list the rules.");
+        return 2;
+    };
+    println!(
+        "{rule}\nDefault: {}\nScope: {}\nRationale: {}\nPositive: {}\nCounterexample: {}\nImprovement: {}\nLimit: {}",
+        spec.default.as_str(),
+        spec.scope,
+        spec.rationale,
+        spec.positive,
+        spec.counterexample,
+        spec.improvement,
+        spec.limit
+    );
+    if let Some(page) = skills::page_for_rule(rule) {
+        println!("Settings: deeplint-rs skills {page}");
     }
+    0
 }
 
 fn check(
@@ -442,9 +481,19 @@ fn validate_restricted_use(
         diagnostics.push(Diagnostic::new(code, message, config));
     };
     let modules = || inventory.modules.iter().map(|module| module.name.as_str());
-    for module in policy.modules.iter().chain(&policy.only_in) {
+    let exceptions = policy.exceptions.iter().map(|exception| &exception.within);
+    for module in policy
+        .modules
+        .iter()
+        .chain(&policy.only_in)
+        .chain(exceptions)
+    {
         let symbols = &mut inventory.symbols.iter();
-        if !modules().any(|known| known == module) && !symbols.any(|(_, path)| path == module) {
+        let functions = &mut inventory.functions.iter();
+        if !modules().any(|known| known == module)
+            && !symbols.any(|(_, path)| path == module)
+            && !functions.any(|f| &f.name == module)
+        {
             report(
                 "unknown-module",
                 format!(

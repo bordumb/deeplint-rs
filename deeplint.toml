@@ -69,3 +69,8 @@ allowed = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::sou
 name = "Keep similar independent of rule evaluation"
 modules = ["deeplint_rs::similar"]
 allowed = ["deeplint_rs::model", "deeplint_rs::similar_functions", "deeplint_rs::similar_git"]
+
+[[module_policies]]
+name = "Keep the built-in guides independent of analysis"
+modules = ["deeplint_rs::skills"]
+forbidden = ["deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules", "deeplint_rs::model"]

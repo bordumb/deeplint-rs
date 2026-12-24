@@ -16,6 +16,7 @@ pub(crate) mod rules_slop;
 pub mod similar;
 pub(crate) mod similar_functions;
 pub(crate) mod similar_git;
+pub mod skills;
 pub mod source;
 pub(crate) mod source_facts;
 pub mod source_guardrails;

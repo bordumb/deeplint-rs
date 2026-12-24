@@ -17,7 +17,7 @@ Start with [the acceptance criteria](docs/specs/0001_initial_spec.md#acceptance-
 - Read the final summary and diagnostics first. Exit 2 or `status: partial` means some requested evidence was unavailable; keep valid findings, but do not treat a missing finding as proof that the pattern is absent. Exit 1 means a complete scan found an error-severity policy violation.
 - Prioritize configured boundary and history findings, then review length, nesting and similarity in the affected code. Inspect the reported sites and callers before changing code. A similarity score does not establish equivalent behavior, and a long replay or integration test may be intentional.
 - Compare saved NDJSON reports from pinned revisions with `deeplint-rs compare BASE CANDIDATE`. Match target, features, selected packages and target kinds; the command rejects incompatible or partial reports. Use `--move OLD=NEW` for a reviewed symbol move. Split production and test counts, and inspect maximum and cumulative flagged-function lines alongside counts. These totals cover only `long-function` findings.
-- Add project-specific policies in `deeplint.toml` when the project can name a post-commit outcome or a full-history scanner. These rules rely on that configuration and report source paths, not proof of commit order or measured latency. Benchmark history work and test partial-result behavior at the caller boundary before deciding on a fix. If configuring for a repo, please see [docs/configuring_deeplint.md](docs/configuring_deeplint.md).
+- Add project-specific policies in `deeplint.toml` when the project can name a post-commit outcome or a full-history scanner. These rules rely on that configuration and report source paths, not proof of commit order or measured latency. Benchmark history work and test partial-result behavior at the caller boundary before deciding on a fix. To configure a repository, follow [the configure-rules skill](skills/configure-rules/SKILL.md).
 
 ## Maintenance
 
@@ -26,6 +26,15 @@ Start with [the acceptance criteria](docs/specs/0001_initial_spec.md#acceptance-
 - Keep transaction boundaries and post-commit failures visible to callers. Never turn an uncertain outcome into an implied rollback.
 - Before changing a hot path, measure work against input or history size. Include startup and publication costs when a change shifts work there.
 - Add a small positive case and a plausible counterexample for each rule. Test source position, evidence, message and severity overrides. Run the installed binary on disposable Cargo workspaces for CLI contracts.
+
+## Skills
+
+Everything under `skills/` is built into the program and shown by `deeplint-rs skills`. To add a guide, add a file; no code changes.
+
+- Start every Markdown file with a `description` that says when to read it. A folder's main page is `SKILL.md`; put details in other files beside it.
+- Add `rules: rule-a, rule-b` to a page that explains how to set up those rules, and `explain` will point to it.
+- Give every `deeplint.toml` table an example. Tests load the examples and check links.
+- Write for an agent that has only the program. Notes about building deeplint-rs belong in `docs/`.
 
 ## Verification
 

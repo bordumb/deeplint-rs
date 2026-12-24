@@ -198,7 +198,7 @@ pub const RULES: &[RuleSpec] = &[
         "Code discards a configured callee with let _ = commit() or commit().ok().",
         "Propagating or matching on the returned Result is exempt.",
         "Handle or return the error outcome explicitly so callers observe failure.",
-        "Best-effort cleanup or telemetry calls may intentionally ignore errors."
+        "Method calls and errors ignored by a branch are not seen. Best-effort cleanup may ignore errors on purpose."
     ),
     rule!(
         "unsafe-outside-allowed-modules",
@@ -647,9 +647,11 @@ impl Config {
             }
         };
         let config: Self = toml::from_str(&content).map_err(|error| {
+            let error = error.to_string();
+            let error = error.trim_end();
             Diagnostic::new(
                 "config-parse",
-                error.to_string(),
+                format!("{error}\nSee `deeplint-rs skills configure-rules` for the settings."),
                 Some("deeplint.toml".into()),
             )
         })?;

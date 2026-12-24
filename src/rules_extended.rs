@@ -998,6 +998,26 @@ impl<'ast> Visit<'ast> for DiscardedResultCollector<'_> {
     fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         match node {
+            syn::Stmt::Expr(syn::Expr::Assign(assign), _) => {
+                if matches!(*assign.left, syn::Expr::Infer(_))
+                    && let Some(callee) = self.resolve_expr_callee(&assign.right)
+                {
+                    self.hits.push((callee, "let-underscore", assign.span()));
+                }
+            }
+            syn::Stmt::Expr(syn::Expr::Call(call), Some(_)) => {
+                if let syn::Expr::Path(function) = &*call.func
+                    && function
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "drop")
+                    && let Some(argument) = call.args.first()
+                    && let Some(callee) = self.resolve_expr_callee(argument)
+                {
+                    self.hits.push((callee, "drop", call.span()));
+                }
+            }
             syn::Stmt::Local(local) => {
                 if matches!(local.pat, syn::Pat::Wild(_))
                     && let Some(init) = &local.init
