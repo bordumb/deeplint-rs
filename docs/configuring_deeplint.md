@@ -68,6 +68,29 @@ unsafe_allowed_modules = ["my_crate::ffi", "my_crate::platform"]
 "libfoo-sys/src/*.rs" = ["unsafe-outside-allowed-modules", "wildcard-reexport"]
 ```
 
+### Protocol cores and state machines (sans-IO)
+Name the modules that should do no IO. deeplint-rs reports the IO they do directly, the IO they reach through helpers, methods and traits, and any async code:
+
+```toml
+[[sans_io_policies]]
+modules = ["my_app::protocol"]
+```
+
+Files, sockets, processes, threads, the clock, environment variables, console output and global randomness are recognized without setup. Three optional settings adjust it:
+
+```toml
+[[sans_io_policies]]
+modules = ["my_app::protocol"]
+forbidden = ["sqlite", "git2::Repository"]  # also treat these as IO
+allowed = ["my_app::storage::ReadStorage"]  # accept this trait, function, module or operation
+allow_async = true
+```
+
+- List your database, git or message-channel crates under `forbidden`. Name one type, such as `git2::Repository`, when the rest of the crate is plain data.
+- If the core is not sans-IO yet, start with the modules that already are, so they stay that way, then add more. Use `deeplint-rs compare` to track the rest.
+- If injecting a trait is your intended design, put the trait under `allowed`.
+- If the core can be a crate of its own, `#![no_std]` gives a stronger guarantee for direct use of `std`.
+
 ### Async services and HTTP/RPC frameworks (e.g., `axum`, `reqwest`)
 Use `[[call_path_policies]]` to catch synchronous helpers called from async handlers (beyond direct stdlib calls already caught by `blocking-in-async`), and `[[type_boundary_policies]]` to keep transport types out of domain APIs:
 

@@ -38,6 +38,7 @@ Findings are questions, not orders. If the code is right as it is, say why and l
 | **Hidden errors** | Bad input that becomes a default value or is silently dropped, and libraries that panic on it | Wrong data looks real, and callers cannot respond |
 | **Tangled structure** | Modules that depend on each other in a loop, or that everything depends on | A small change spreads further than it should |
 | **Broken boundaries** | Dependencies you have ruled out, such as business logic importing the database layer | The design you chose stays in place as the code grows |
+| **IO inside core logic** | Files, network, clock or database use in modules you want free of it (sans-IO), even through helpers and traits | Logic without IO is easy to test, reuse and run anywhere |
 | **Types that allow mistakes** | Status kept in several true/false fields, or public fields that skip a type's own checks | Combinations that should be impossible can happen |
 | **Weak tests** | Tests with no checks, or checks that can never fail | A passing test may prove nothing |
 

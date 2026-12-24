@@ -17,8 +17,8 @@ allowed = ["deeplint_rs::model"]
 
 [[module_policies]]
 name = "Keep source adapters independent of rule evaluation"
-modules = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts", "deeplint_rs::source_test_helpers"]
-allowed = ["deeplint_rs::model", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts", "deeplint_rs::source_test_helpers"]
+modules = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_path_uses", "deeplint_rs::source_test_facts", "deeplint_rs::source_test_helpers"]
+allowed = ["deeplint_rs::model", "deeplint_rs::source_facts", "deeplint_rs::source_path_uses", "deeplint_rs::source_test_facts", "deeplint_rs::source_test_helpers"]
 
 [[module_policies]]
 name = "Keep rules_common a pure leaf for rule evaluators"
@@ -39,6 +39,16 @@ allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "
 name = "Keep rules_failures acyclic with the other rule modules"
 modules = ["deeplint_rs::rules_failures"]
 allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::rules_common"]
+
+[[module_policies]]
+name = "Keep rules_sans_io acyclic with the other rule modules"
+modules = ["deeplint_rs::rules_sans_io"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::source_path_uses", "deeplint_rs::call_resolution", "deeplint_rs::io_operations", "deeplint_rs::rules_common"]
+
+[[module_policies]]
+name = "Keep call resolution independent of rules"
+modules = ["deeplint_rs::call_resolution"]
+allowed = ["deeplint_rs::model", "deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_path_uses", "deeplint_rs::io_operations", "deeplint_rs::rules_common"]
 
 [[module_policies]]
 name = "Keep the git adapter independent of analysis"

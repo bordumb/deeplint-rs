@@ -231,6 +231,16 @@ pub const RULES: &[RuleSpec] = &[
         "Static call paths do not prove runtime reachability or latency."
     ),
     rule!(
+        "sans-io-boundary",
+        Severity::Error,
+        "modules named in sans_io_policies",
+        "Logic that performs IO, reads the clock or waits needs a real environment to run and test.",
+        "A core function calls Instant::now(), names a TcpStream, is async, or calls a helper that reads a file.",
+        "Plain data such as SocketAddr, an Instant or generator passed in, and generic Read or Write are not IO.",
+        "Take data, time and randomness as input and return effects for the caller to perform.",
+        "Types are read from syntax, so some method calls, macros and unlisted external crates are not traced."
+    ),
+    rule!(
         "kitchen-sink-trait",
         Severity::Advisory,
         "Rust trait definitions",
@@ -410,6 +420,8 @@ pub struct Config {
     #[serde(default)]
     pub(crate) call_path_policies: Vec<CallPathPolicy>,
     #[serde(default)]
+    pub(crate) sans_io_policies: Vec<SansIoPolicy>,
+    #[serde(default)]
     pub(crate) effect_result_policies: Vec<EffectResultPolicy>,
     #[serde(default)]
     pub(crate) per_file_ignores: BTreeMap<String, Vec<String>>,
@@ -545,6 +557,26 @@ pub struct CallPathPolicy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SansIoPolicy {
+    #[serde(default = "sans_io_name")]
+    pub name: String,
+    pub modules: Vec<String>,
+    /// Crates, modules or items to treat as IO besides the built-in ones.
+    #[serde(default)]
+    pub forbidden: Vec<String>,
+    /// IO this core may use, and functions or modules not to look into.
+    #[serde(default)]
+    pub allowed: Vec<String>,
+    #[serde(default)]
+    pub allow_async: bool,
+}
+
+fn sans_io_name() -> String {
+    "sans-IO core".to_string()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectResultPolicy {
     pub name: String,
     pub callees: Vec<String>,
@@ -625,6 +657,10 @@ impl Config {
 
     pub fn call_path_policies(&self) -> &[CallPathPolicy] {
         &self.call_path_policies
+    }
+
+    pub fn sans_io_policies(&self) -> &[SansIoPolicy] {
+        &self.sans_io_policies
     }
 
     pub fn effect_result_policies(&self) -> &[EffectResultPolicy] {
@@ -745,6 +781,25 @@ fn validate_policies(config: &Config) -> Result<(), Diagnostic> {
     validate_behavioral_policies(config, &mut names)
 }
 
+/// The name is optional, so only the paths need checking.
+fn validate_sans_io_policies(policies: &[SansIoPolicy]) -> Result<(), Diagnostic> {
+    let is_valid = |policy: &&SansIoPolicy| {
+        let listed = [&policy.modules, &policy.forbidden, &policy.allowed];
+        !policy.modules.is_empty() && listed.into_iter().flatten().all(|p| !p.trim().is_empty())
+    };
+    match policies.iter().find(|policy| !is_valid(policy)) {
+        None => Ok(()),
+        Some(policy) => Err(Diagnostic::new(
+            "invalid-policy",
+            format!(
+                "sans-IO policy {:?} needs modules and no empty paths",
+                policy.name
+            ),
+            Some("deeplint.toml".into()),
+        )),
+    }
+}
+
 fn validate_boundary_policies(
     config: &Config,
     names: &mut BTreeSet<String>,
@@ -770,6 +825,7 @@ fn validate_boundary_policies(
             names,
         )?;
     }
+    validate_sans_io_policies(&config.sans_io_policies)?;
     for policy in &config.type_boundary_policies {
         validate_policy(&policy.name, &policy.modules, &policy.forbidden, names)?;
     }

@@ -1395,6 +1395,43 @@ pub(crate) fn use_paths(
     }
 }
 
+/// `std::fs::read` for `::std::fs::read::<u8>`.
+pub(crate) fn plain_path(path: &syn::Path) -> String {
+    let names: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    names.join("::")
+}
+
+/// `("S", "ReadStorage")` for `<S: ReadStorage>` or `where S: ReadStorage`.
+pub(crate) fn trait_bounds(generics: &syn::Generics) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for parameter in generics.type_params() {
+        let name = parameter.ident.to_string();
+        let traits = traits_in(&parameter.bounds);
+        found.extend(traits.into_iter().map(|path| (name.clone(), path)));
+    }
+    let predicates = generics.where_clause.iter().flat_map(|w| &w.predicates);
+    for predicate in predicates {
+        if let syn::WherePredicate::Type(bound) = predicate
+            && let syn::Type::Path(ty) = &bound.bounded_ty
+        {
+            let name = plain_path(&ty.path);
+            let traits = traits_in(&bound.bounds);
+            found.extend(traits.into_iter().map(|path| (name.clone(), path)));
+        }
+    }
+    found
+}
+
+pub(crate) fn traits_in<'a>(
+    bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>,
+) -> Vec<String> {
+    let traits = bounds.into_iter().filter_map(|bound| match bound {
+        syn::TypeParamBound::Trait(bound) => Some(plain_path(&bound.path)),
+        _ => None,
+    });
+    traits.collect()
+}
+
 pub(crate) fn macro_exprs(mac: &syn::Macro) -> Option<Vec<syn::Expr>> {
     use syn::parse::Parser;
     let parsed = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated

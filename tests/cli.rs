@@ -801,3 +801,41 @@ impl Runner {
     );
     assert!(findings(&records, "deep-nesting").is_empty());
 }
+
+#[test]
+fn densely_linked_modules_do_not_stall_the_cycle_search() {
+    // Every `c*` module links to every other, and only `b` leads back to `a`.
+    let names: Vec<String> = (10..34).map(|n| format!("c{n}")).collect();
+    let mut source = String::from(
+        "pub mod a { use crate::b::X as B; pub struct X; }\npub mod z { use crate::a::X as A; pub struct X; }\n",
+    );
+    let links = |from: &str| -> String {
+        let others = names.iter().filter(|name| *name != from);
+        others
+            .map(|name| format!("use crate::{name}::X as U{name}; "))
+            .collect()
+    };
+    source.push_str(&format!(
+        "pub mod b {{ {} use crate::z::X as Z; pub struct X; }}\n",
+        links("b")
+    ));
+    for name in &names {
+        source.push_str(&format!(
+            "pub mod {name} {{ {} use crate::b::X as B; pub struct X; }}\n",
+            links(name)
+        ));
+    }
+    let fixture = project(&source, "");
+    let started = std::time::Instant::now();
+    let (_, records) = run(fixture.path());
+    let cycles = findings(&records, "module-use-cycle");
+    assert_eq!(cycles.len(), 1);
+    let path: Vec<&str> = cycles[0]["evidence"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| edge["to_module"].as_str().unwrap())
+        .collect();
+    assert_eq!(path, ["fixture::b", "fixture::z", "fixture::a"]);
+    assert!(started.elapsed().as_secs() < 20);
+}

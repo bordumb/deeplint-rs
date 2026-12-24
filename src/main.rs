@@ -376,6 +376,15 @@ fn validate_policy_symbols(
     inventory: &source::Inventory,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    for module in config.sans_io_policies().iter().flat_map(|p| &p.modules) {
+        if !inventory.modules.iter().any(|known| known.name == *module) {
+            diagnostics.push(Diagnostic::new(
+                "unknown-module",
+                format!("sans-IO module {module} was not found, so nothing in it was checked"),
+                Some("deeplint.toml".into()),
+            ));
+        }
+    }
     for name in &config.review().compatibility_facades {
         validate_unique_symbol(name, "compatibility facade", inventory, diagnostics);
     }

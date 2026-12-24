@@ -135,6 +135,53 @@ pub struct Import {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UseKind {
+    /// A called function, including `self.name()` as `Self::name`.
+    Call,
+    /// Any other expression path, such as a function passed by name.
+    Value,
+    Type,
+    Macro,
+    /// A method on something other than `self`.
+    Method,
+    Async,
+}
+
+/// What a method is called on, as far as syntax tells.
+#[derive(Clone, Debug)]
+pub enum Receiver {
+    SelfValue,
+    /// A parameter; locals are replaced by what they were set to.
+    Parameter(String),
+    Field(Box<Receiver>, String),
+    /// The result of a method.
+    Returned(Box<Receiver>, String),
+    /// The result of a function, or a value of a named type.
+    Called(String),
+}
+
+/// A name as written, before imports are applied.
+#[derive(Clone, Debug)]
+pub struct PathUse {
+    pub kind: UseKind,
+    pub path: String,
+    pub receiver: Option<Receiver>,
+    pub has_arguments: bool,
+    pub site: Site,
+}
+
+/// An item as written, without the methods that are recorded as functions.
+#[derive(Clone)]
+pub struct Declaration {
+    pub item: syn::Item,
+    pub path: String,
+    pub module: String,
+    pub target: String,
+    pub is_test: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiverKind {
     Value,
     Ref,
@@ -159,6 +206,12 @@ pub struct Function {
     pub params: Vec<String>,
     pub param_types: Vec<String>,
     pub return_type_paths: Vec<String>,
+    /// Parameters with a plain name, and their types.
+    pub inputs: Vec<(String, syn::Type)>,
+    /// Generic parameters and the traits they must implement, one per pair.
+    pub bounds: Vec<(String, String)>,
+    /// The trait, as written, when this is a method of a trait impl.
+    pub implements: Option<String>,
     pub body: syn::Block,
     pub output: syn::ReturnType,
     /// Documentation text, one line per `#[doc]` attribute.

@@ -1,7 +1,7 @@
 use crate::model::{
-    AllowAttrFact, AmbientStaticFact, Diagnostic, EnumFact, ExclusiveFeatureGuard, FeatureCfgFact,
-    Function, Import, Module, PublicItemFact, Site, StructFact, TestHazardFact, TraitFact,
-    UnsafeFact, ValidatorFact, WeakTestFact,
+    AllowAttrFact, AmbientStaticFact, Declaration, Diagnostic, EnumFact, ExclusiveFeatureGuard,
+    FeatureCfgFact, Function, Import, Module, PublicItemFact, Site, StructFact, TestHazardFact,
+    TraitFact, UnsafeFact, ValidatorFact, WeakTestFact,
 };
 use crate::source_facts as facts;
 use crate::source_test_helpers::TestHelperIndex;
@@ -21,6 +21,7 @@ pub struct Inventory {
     pub symbols: BTreeSet<(String, String)>,
     pub imports: Vec<Import>,
     pub functions: Vec<Function>,
+    pub declarations: Vec<Declaration>,
     pub structs: Vec<StructFact>,
     pub enums: Vec<EnumFact>,
     pub validators: Vec<ValidatorFact>,
@@ -505,6 +506,7 @@ impl Inventory {
         self.inactive_module_paths
             .append(&mut local.inactive_module_paths);
         self.symbols.append(&mut local.symbols);
+        self.declarations.append(&mut local.declarations);
         self.imports.append(&mut local.imports);
         self.functions.append(&mut local.functions);
         self.structs.append(&mut local.structs);
@@ -909,6 +911,7 @@ fn scan_active_item(
     inv: &mut Inventory,
     stack: &mut BTreeSet<PathBuf>,
 ) {
+    record_declaration(scope, item, inv);
     match item {
         syn::Item::Mod(module) => scan_module(scope, module, inv, stack),
         syn::Item::Use(import) => scan_use(scope, import, inv),
@@ -941,6 +944,29 @@ fn scan_active_item(
         syn::Item::Macro(item) => scan_macro(scope, item, inv, stack),
         _ => {}
     }
+}
+
+fn record_declaration(scope: &ScanScope<'_>, item: &syn::Item, inv: &mut Inventory) {
+    let item = match item {
+        syn::Item::Impl(block) => {
+            let mut header = block.clone();
+            header.items.clear();
+            let others = block.items.iter();
+            let others = others.filter(|member| !matches!(member, syn::ImplItem::Fn(_)));
+            header.items.extend(others.cloned());
+            syn::Item::Impl(header)
+        }
+        syn::Item::Fn(_) | syn::Item::Mod(_) | syn::Item::Use(_) | syn::Item::Macro(_) => return,
+        other => other.clone(),
+    };
+    inv.declarations.push(Declaration {
+        item,
+        path: facts::normalize_rel_path(scope.root, scope.path),
+        module: scope.module.to_string(),
+        target: scope.target.to_string(),
+        is_test: scope.is_non_prod,
+        selected: scope.selected,
+    });
 }
 
 fn register_named_item(
@@ -1199,6 +1225,8 @@ fn scan_impl(scope: &ScanScope<'_>, item: &syn::ItemImpl, inv: &mut Inventory) {
         is_inherent: item.trait_.is_none(),
         impl_hidden,
         is_index_impl,
+        implements: item.trait_.as_ref().map(|(_, p, _)| facts::plain_path(p)),
+        bounds: facts::trait_bounds(&item.generics),
     };
     for member in &item.items {
         if let syn::ImplItem::Fn(method) = member {
@@ -1213,6 +1241,8 @@ struct ImplMethodCtx<'a> {
     is_inherent: bool,
     impl_hidden: bool,
     is_index_impl: bool,
+    implements: Option<String>,
+    bounds: Vec<(String, String)>,
 }
 
 fn scan_impl_method(
@@ -1252,6 +1282,8 @@ fn scan_impl_method(
     if let Some(pushed) = inv.functions.get_mut(idx) {
         pushed.is_index_impl = mctx.is_index_impl;
         pushed.is_trait_impl = !mctx.is_inherent;
+        pushed.implements.clone_from(&mctx.implements);
+        pushed.bounds.extend(mctx.bounds.iter().cloned());
     }
 }
 
@@ -1712,6 +1744,9 @@ fn function(
         params,
         param_types,
         return_type_paths,
+        inputs: named_inputs(sig),
+        bounds: facts::trait_bounds(&sig.generics),
+        implements: None,
         body: body.clone(),
         output: sig.output.clone(),
         doc: facts::doc_text(attrs),
@@ -1722,6 +1757,17 @@ fn function(
         ),
         selected: ctx.selected,
     }
+}
+
+fn named_inputs(sig: &syn::Signature) -> Vec<(String, syn::Type)> {
+    let named = sig.inputs.iter().filter_map(|arg| match arg {
+        syn::FnArg::Typed(pat) => match &*pat.pat {
+            syn::Pat::Ident(name) => Some((name.ident.to_string(), (*pat.ty).clone())),
+            _ => None,
+        },
+        syn::FnArg::Receiver(_) => None,
+    });
+    named.collect()
 }
 
 /// Type paths named by the parameters and by the return type.

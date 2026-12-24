@@ -227,7 +227,7 @@ impl ImportScopes {
     }
 }
 
-fn absolute_import(from: &str, raw: &str) -> String {
+pub(crate) fn absolute_import(from: &str, raw: &str) -> String {
     let parts: Vec<&str> = from.split("::").collect();
     if raw == "crate" {
         parts[0].to_string()

@@ -6,6 +6,7 @@ use crate::rules_common::{
     resolved_call, span_site, token_sequence, unique_functions,
 };
 use crate::rules_extended;
+use crate::rules_sans_io::evaluate_sans_io;
 use crate::source::Inventory;
 use proc_macro2::TokenTree;
 use quote::ToTokens;
@@ -32,6 +33,7 @@ pub fn evaluate_with_structure(
     }
     lifecycle(inv, config, context, &mut findings);
     history_and_call_paths(inv, config, context, &mut findings);
+    evaluate_sans_io(inv, config, context, &mut findings);
     similarity(inv, config, context, &mut findings);
     rules_extended::evaluate_extended(inv, &edges, config, context, &mut findings);
     let structure = rules_extended::build_structure_snapshot(inv, &edges);
@@ -179,6 +181,35 @@ fn resolved_import_path(import: &Import, aliases: &AliasMap, reexports: &Reexpor
     path
 }
 
+/// `std` and other crates can be forbidden by name. An `allowed` list only
+/// describes the workspace's own modules, so it says nothing about them.
+fn check_external_import(
+    import: &Import,
+    path: &str,
+    config: &Config,
+    context: &Context,
+    out: &mut Vec<Finding>,
+) {
+    for policy in &config.module_policies {
+        let covers = |list: &[String], path: &str| list.iter().any(|m| prefix(m, path, "::"));
+        if !covers(&policy.modules, &import.from) || !covers(&policy.forbidden, path) {
+            continue;
+        }
+        emit(
+            out,
+            config,
+            context,
+            "forbidden-module-use",
+            &import.site,
+            format!(
+                "{} imports {path} under policy {}. Investigate moving the use behind the intended boundary; retain it if this module owns the adapter.",
+                import.from, policy.name
+            ),
+            json!({"policy":policy.name,"from_module":import.from,"to_module":path,"target":import.target,"raw_path":import.raw,"alias":import.alias}),
+        );
+    }
+}
+
 fn check_module_policies(
     import: &Import,
     destination: &str,
@@ -301,6 +332,8 @@ fn imports(
         };
         let pre_reexport = alias_resolved_path(import, &aliases);
         let Some(path) = resolve_internal_import(import, &aliases, &reexports, names, inv) else {
+            let path = resolved_import_path(import, &aliases, &reexports);
+            check_external_import(import, &path, config, context, out);
             continue;
         };
         let Some(destination) = names
@@ -528,8 +561,9 @@ fn cycle_from(
             if let Some(found) = cycle_from(start, &edge.to, graph, visited, path) {
                 return Some(found);
             }
+            // A module that failed once stays visited: any later way back to the
+            // start would pass through a module that had already failed itself.
             path.pop();
-            visited.remove(&edge.to);
         }
     }
     None
