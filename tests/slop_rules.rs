@@ -577,3 +577,41 @@ fn micro_helper_duplication_counts_statements_inside_blocks() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0]["evidence"]["statement_count"], 4);
 }
+
+/// Modules that import everything from each other give each name hundreds of possible paths.
+/// Following them again for each call once made a large workspace take minutes.
+#[test]
+fn glob_imports_between_test_modules_stay_fast() {
+    const MODULES: usize = 60;
+    let mut source = String::from("#[cfg(test)]\nmod tests {\n");
+    for this in 0..MODULES {
+        source.push_str(&format!("mod m{this} {{\n"));
+        for other in (0..MODULES).filter(|other| *other != this) {
+            source.push_str(&format!("use super::m{other}::*;\n"));
+        }
+        source.push_str(&format!("pub struct Rig{this};\nimpl Rig{this} {{\n"));
+        for method in 0..30 {
+            let next = (this + 1) % MODULES;
+            source.push_str(&format!(
+                "pub fn step{this}_{method}(&self) -> Rig{next} {{ Rig{next} }}\n"
+            ));
+        }
+        source.push_str(&format!(
+            "pub fn check{this}(&self) {{ assert_eq!(1 + 1, 2); }}\n}}\n\
+             #[test]\nfn checks() {{ Rig{this}.check{this}(); }}\n\
+             #[test]\nfn hollow() {{ let _ = Rig{this}.step{this}_0(); }}\n}}\n"
+        ));
+    }
+    source.push_str("}\n");
+    let dir = project(&source, "");
+
+    let started = std::time::Instant::now();
+    let (_, records) = run(dir.path());
+    let elapsed = started.elapsed();
+
+    let weak = records
+        .iter()
+        .filter(|r| r["rule"] == "weak-test-assertion");
+    assert_eq!(weak.count(), MODULES, "only the hollow tests");
+    assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
+}
