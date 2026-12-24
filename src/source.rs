@@ -83,27 +83,88 @@ struct ScanTarget {
     features: Vec<String>,
 }
 
+/// The workspace's `Cargo.lock` as it was before Cargo ran. A scan must not change the project.
+struct LockFile {
+    path: PathBuf,
+    content: Option<Vec<u8>>,
+}
+
+impl LockFile {
+    fn remember(manifest: &Path) -> Result<Self, Diagnostic> {
+        let located = std::process::Command::new("cargo")
+            .args(["locate-project", "--workspace", "--message-format", "plain"])
+            .arg("--manifest-path")
+            .arg(manifest)
+            .output()
+            .map_err(|e| Diagnostic::new("cargo-metadata", e.to_string(), None))?;
+        if !located.status.success() {
+            let reason = String::from_utf8_lossy(&located.stderr).trim().to_string();
+            return Err(Diagnostic::new("cargo-metadata", reason, None));
+        }
+        let root = PathBuf::from(String::from_utf8_lossy(&located.stdout).trim());
+        let path = root.with_file_name("Cargo.lock");
+        let content = read_if_present(&path)?;
+        Ok(Self { path, content })
+    }
+
+    fn restore(self) -> Result<(), Diagnostic> {
+        if read_if_present(&self.path)? == self.content {
+            return Ok(());
+        }
+        let restored = match &self.content {
+            Some(content) => std::fs::write(&self.path, content),
+            None => std::fs::remove_file(&self.path),
+        };
+        restored.map_err(|e| lock_file_error(&self.path, &e))
+    }
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, Diagnostic> {
+    match std::fs::read(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(lock_file_error(path, &e)),
+    }
+}
+
+fn lock_file_error(path: &Path, error: &std::io::Error) -> Diagnostic {
+    let message = format!("cannot keep {} as it was: {error}", path.display());
+    Diagnostic::new("cargo-metadata", message, None)
+}
+
 pub fn cargo_inventory(
     manifest: &Path,
     features: &[String],
     default_features: bool,
     target: Option<&str>,
 ) -> Result<(PathBuf, Value), Diagnostic> {
-    let mut command = std::process::Command::new("cargo");
-    command.args(["metadata", "--format-version", "1", "--manifest-path"]);
-    command.arg(manifest);
-    if !default_features {
-        command.arg("--no-default-features");
+    let metadata = |locked: bool| {
+        let mut command = std::process::Command::new("cargo");
+        command.args(["metadata", "--format-version", "1", "--manifest-path"]);
+        command.arg(manifest);
+        if locked {
+            command.arg("--locked");
+        }
+        if !default_features {
+            command.arg("--no-default-features");
+        }
+        if !features.is_empty() {
+            command.arg("--features").arg(features.join(","));
+        }
+        if let Some(target) = target {
+            command.arg("--filter-platform").arg(target);
+        }
+        command
+            .output()
+            .map_err(|e| Diagnostic::new("cargo-metadata", e.to_string(), None))
+    };
+    let mut result = metadata(true)?;
+    if !result.status.success() {
+        // The lock file may be missing or outdated. Cargo then writes one, so put it back after.
+        let lock = LockFile::remember(manifest)?;
+        result = metadata(false)?;
+        lock.restore()?;
     }
-    if !features.is_empty() {
-        command.arg("--features").arg(features.join(","));
-    }
-    if let Some(target) = target {
-        command.arg("--filter-platform").arg(target);
-    }
-    let result = command
-        .output()
-        .map_err(|e| Diagnostic::new("cargo-metadata", e.to_string(), None))?;
     if !result.status.success() {
         return Err(Diagnostic::new(
             "cargo-metadata",

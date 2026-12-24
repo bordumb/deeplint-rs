@@ -2,6 +2,8 @@
 
 use crate::model::WeakTestFact;
 use crate::source_facts::{self as facts, FactContext};
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
 
@@ -14,6 +16,8 @@ pub(crate) struct TestHelperIndex {
     /// Paths of modules and free helper functions.
     defined: BTreeSet<String>,
     helpers: Vec<Helper>,
+    /// Names of asserting macros, with a trailing `!`. Macro names have no module path here.
+    asserting_macros: BTreeSet<String>,
     pending: Vec<(WeakTestFact, CallRefs)>,
 }
 
@@ -42,10 +46,11 @@ struct Signatures {
     returns: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// Absolute but unresolved paths named in a body, and the methods it calls.
+/// Absolute but unresolved paths named in a body, and the methods and macros it calls.
 #[derive(Default)]
 pub(crate) struct CallRefs {
     paths: BTreeSet<String>,
+    macros: BTreeSet<String>,
     methods: BTreeSet<String>,
 }
 
@@ -104,6 +109,10 @@ impl TestHelperIndex {
         });
     }
 
+    pub(crate) fn record_asserting_macro(&mut self, name: String) {
+        self.asserting_macros.insert(name);
+    }
+
     /// Holds a `no-assertion` fact until every module of the target has been read.
     pub(crate) fn defer(&mut self, fact: WeakTestFact, calls: CallRefs) {
         self.pending.push((fact, calls));
@@ -160,7 +169,7 @@ impl TestHelperIndex {
 
     /// Collects helpers that assert directly or through other helpers.
     fn asserting_functions(&self, signatures: &Signatures) -> BTreeSet<String> {
-        let mut asserting = BTreeSet::new();
+        let mut asserting = self.asserting_macros.clone();
         let mut undecided = Vec::new();
         for (helper, names) in self.helpers.iter().zip(&signatures.names) {
             if helper.asserts {
@@ -203,6 +212,7 @@ impl TestHelperIndex {
         {
             targets.extend(calls.methods.iter().map(|m| format!("{owner}::{m}")));
         }
+        targets.extend(calls.macros.iter().cloned());
         targets
     }
 
@@ -260,7 +270,11 @@ pub(crate) fn call_refs(module: &str, self_ty: Option<&str>, block: &syn::Block)
         module,
         imports: ModuleImports::default(),
     };
+    let nested = used_nested_fns(block);
     local_imports.visit_block(block);
+    for func in &nested {
+        local_imports.visit_block(&func.block);
+    }
     let mut collector = CallCollector {
         module,
         self_ty,
@@ -269,6 +283,9 @@ pub(crate) fn call_refs(module: &str, self_ty: Option<&str>, block: &syn::Block)
     };
     collector.refs.paths.extend(self_ty.map(str::to_string));
     collector.visit_block(block);
+    for func in &nested {
+        collector.visit_block(&func.block);
+    }
     collector.refs
 }
 
@@ -331,6 +348,9 @@ impl<'ast> Visit<'ast> for CallCollector<'_> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Some(name) = node.path.segments.last() {
+            self.refs.macros.insert(format!("{}!", name.ident));
+        }
         for expr in facts::macro_exprs(node).into_iter().flatten() {
             Visit::visit_expr(self, &expr);
         }
@@ -372,4 +392,46 @@ fn absolute(module: &str, raw: &str) -> Option<String> {
     }
     base.extend(segments);
     Some(base.join("::"))
+}
+
+/// Finds functions declared inside a body that the body names, directly or through one another.
+pub(crate) fn used_nested_fns(block: &syn::Block) -> Vec<&syn::ItemFn> {
+    let mut waiting = Vec::new();
+    let mut names = BTreeMap::new();
+    split_nested_fns(block, &mut waiting, &mut names);
+    let mut used = Vec::new();
+    while let Some(at) = waiting
+        .iter()
+        .position(|func| names.contains_key(&func.sig.ident.to_string()))
+    {
+        let func = waiting.remove(at);
+        split_nested_fns(&func.block, &mut waiting, &mut names);
+        used.push(func);
+    }
+    used
+}
+
+fn split_nested_fns<'a>(
+    block: &'a syn::Block,
+    nested: &mut Vec<&'a syn::ItemFn>,
+    names: &mut BTreeMap<String, usize>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            syn::Stmt::Item(syn::Item::Fn(func)) => nested.push(func),
+            _ => count_stream_idents(stmt.to_token_stream(), names),
+        }
+    }
+}
+
+pub(crate) fn count_stream_idents(stream: TokenStream, counts: &mut BTreeMap<String, usize>) {
+    for token in stream {
+        match token {
+            TokenTree::Ident(ident) => {
+                *counts.entry(ident.to_string()).or_default() += 1;
+            }
+            TokenTree::Group(group) => count_stream_idents(group.stream(), counts),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
 }

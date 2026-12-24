@@ -1,6 +1,8 @@
 use crate::model::WeakTestFact;
 use crate::source_facts::{self as facts, FactContext};
-use crate::source_test_helpers::{self as helpers, TestHelperIndex};
+use crate::source_test_helpers::{
+    self as helpers, TestHelperIndex, count_stream_idents, used_nested_fns,
+};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +18,7 @@ pub(crate) fn collect_weak_tests_in_module(
 ) {
     let active_fns = active_module_fns(ctx, items);
     index.record_imports(ctx, items);
-    if ctx.is_test {
-        record_shared_helpers(ctx, items, &active_fns, index);
-    }
+    record_shared_helpers(ctx, items, &active_fns, index);
     if !active_fns.iter().any(|func| is_test_fn(&func.attrs)) {
         return;
     }
@@ -114,13 +114,69 @@ pub(crate) fn is_test_fn(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Also true for `#[cfg_attr(condition, should_panic)]`.
 fn has_should_panic(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path()
-            .segments
-            .last()
-            .is_some_and(|seg| seg.ident == "should_panic")
+        let named = attr.path().segments.last();
+        if named.is_some_and(|seg| seg.ident == "should_panic") {
+            return true;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        attr.path().is_ident("cfg_attr")
+            && list
+                .tokens
+                .clone()
+                .into_iter()
+                .any(|token| matches!(token, TokenTree::Ident(name) if name == "should_panic"))
     })
+}
+
+/// Macros defined with `macro_rules!` directly in a module.
+fn active_macros<'a>(
+    ctx: &FactContext<'_>,
+    items: &'a [syn::Item],
+) -> Vec<(String, &'a syn::ItemMacro)> {
+    let active = |attrs: &[syn::Attribute]| {
+        facts::cfg_active(attrs, ctx.features, ctx.target_triple, true) != Ok(false)
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Macro(mac) if active(&mac.attrs) => {
+                Some((macro_key(mac.ident.as_ref()?), mac))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Keeps macros apart from functions of the same name.
+fn macro_key(name: &impl ToString) -> String {
+    format!("{}!", name.to_string())
+}
+
+/// True for a helper such as `fn is_send<T: Send>() {}`. Its body is empty because the compiler
+/// does the check: a call builds only if the type meets the bound.
+fn is_compile_time_check(sig: &syn::Signature, block: &syn::Block) -> bool {
+    let bounded = |bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>| {
+        bounds.iter().any(|bound| {
+            matches!(bound, syn::TypeParamBound::Trait(t)
+                if matches!(t.modifier, syn::TraitBoundModifier::None))
+        })
+    };
+    let generics = &sig.generics;
+    let predicates = generics.where_clause.iter().flat_map(|w| &w.predicates);
+    block.stmts.is_empty()
+        && (generics.type_params().any(|param| bounded(&param.bounds))
+            || predicates
+                .into_iter()
+                .any(|p| matches!(p, syn::WherePredicate::Type(t) if bounded(&t.bounds)))
+            || sig.inputs.iter().any(|input| {
+                matches!(input, syn::FnArg::Typed(arg)
+                    if matches!(&*arg.ty, syn::Type::ImplTrait(t) if bounded(&t.bounds)))
+            }))
 }
 
 fn compute_verifying_helpers(
@@ -132,21 +188,26 @@ fn compute_verifying_helpers(
     let mut verified = BTreeSet::new();
     for func in fns {
         if !is_test_fn(&func.attrs) {
-            register_helper_block(
+            let summary = summarize_helper(&func.sig, &func.block);
+            register_helper(
                 func.sig.ident.to_string(),
-                &func.block,
+                summary,
                 &mut helpers,
                 &mut verified,
             );
         }
     }
-    for (_, method) in active_impl_methods(ctx, items) {
-        register_helper_block(
+    for (_, method) in active_impl_methods(ctx, items, false) {
+        let summary = summarize_helper(&method.sig, &method.block);
+        register_helper(
             method.sig.ident.to_string(),
-            &method.block,
+            summary,
             &mut helpers,
             &mut verified,
         );
+    }
+    for (name, mac) in active_macros(ctx, items) {
+        register_helper(name, summarize_macro(mac), &mut helpers, &mut verified);
     }
     for _ in 0..6 {
         let mut changed = false;
@@ -163,26 +224,36 @@ fn compute_verifying_helpers(
     verified
 }
 
-/// Records helpers that tests in other modules of the target can call.
+/// Records test-only helpers that tests in other modules of the target can call. Outside a test
+/// module, only items marked `#[cfg(test)]` count, so production code never vouches for a test.
 fn record_shared_helpers(
     ctx: &FactContext<'_>,
     items: &[syn::Item],
     fns: &[&syn::ItemFn],
     index: &mut TestHelperIndex,
 ) {
-    for func in fns.iter().filter(|func| !is_test_fn(&func.attrs)) {
-        let asserts = summarize_verification(&func.block, true).direct_verify;
-        index.record_function(ctx, func, asserts);
+    let test_only = |attrs: &[syn::Attribute]| ctx.is_test || facts::has_cfg_test(attrs);
+    for func in fns {
+        if !is_test_fn(&func.attrs) && test_only(&func.attrs) {
+            let asserts = summarize_helper(&func.sig, &func.block).direct_verify;
+            index.record_function(ctx, func, asserts);
+        }
     }
-    for (self_ty, method) in active_impl_methods(ctx, items) {
-        let asserts = summarize_verification(&method.block, true).direct_verify;
+    for (self_ty, method) in active_impl_methods(ctx, items, !ctx.is_test) {
+        let asserts = summarize_helper(&method.sig, &method.block).direct_verify;
         index.record_method(ctx, self_ty, method, asserts);
+    }
+    for (name, mac) in active_macros(ctx, items) {
+        if test_only(&mac.attrs) && summarize_macro(mac).direct_verify {
+            index.record_asserting_macro(name);
+        }
     }
 }
 
 fn active_impl_methods<'a>(
     ctx: &FactContext<'_>,
     items: &'a [syn::Item],
+    only_cfg_test: bool,
 ) -> Vec<(&'a syn::Type, &'a syn::ImplItemFn)> {
     let active = |attrs: &[syn::Attribute]| {
         facts::cfg_active(attrs, ctx.features, ctx.target_triple, true) != Ok(false)
@@ -198,6 +269,9 @@ fn active_impl_methods<'a>(
         for member in &imp.items {
             if let syn::ImplItem::Fn(method) = member
                 && active(&method.attrs)
+                && (!only_cfg_test
+                    || facts::has_cfg_test(&imp.attrs)
+                    || facts::has_cfg_test(&method.attrs))
             {
                 methods.push((&*imp.self_ty, method));
             }
@@ -206,13 +280,12 @@ fn active_impl_methods<'a>(
     methods
 }
 
-fn register_helper_block(
+fn register_helper(
     name: String,
-    block: &syn::Block,
+    summary: VerificationSummary,
     helpers: &mut BTreeMap<String, BTreeSet<String>>,
     verified: &mut BTreeSet<String>,
 ) {
-    let summary = summarize_verification(block, true);
     if summary.direct_verify {
         verified.insert(name.clone());
     }
@@ -232,11 +305,10 @@ fn inspect_test_fn(
     let fn_name = func.sig.ident.to_string();
     let owner = format!("{}::{fn_name}", ctx.module);
     let summary = summarize_verification(&func.block, false);
-    let nested = nested_verifying_fns(&func.block, verifying_helpers);
     let calls_verifying = summary
         .called_leaves
         .iter()
-        .any(|callee| verifying_helpers.contains(callee) || nested.contains(callee));
+        .any(|callee| verifying_helpers.contains(callee));
     let exempt_no_assert =
         has_should_panic(&func.attrs) || !matches!(func.sig.output, syn::ReturnType::Default);
     if !exempt_no_assert && !summary.direct_verify && !calls_verifying {
@@ -250,23 +322,6 @@ fn inspect_test_fn(
         index.defer(fact, helpers::call_refs(ctx.module, None, &func.block));
     }
     collect_weak_assert_macros(ctx, &owner, &fn_name, &func.block, out);
-}
-
-/// Names functions declared inside a test body that assert or call a verifying helper.
-fn nested_verifying_fns(
-    block: &syn::Block,
-    verifying_helpers: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut nested = BTreeSet::new();
-    for stmt in &block.stmts {
-        if let syn::Stmt::Item(syn::Item::Fn(func)) = stmt {
-            let summary = summarize_verification(&func.block, true);
-            if summary.direct_verify || !summary.called_leaves.is_disjoint(verifying_helpers) {
-                nested.insert(func.sig.ident.to_string());
-            }
-        }
-    }
-    nested
 }
 
 fn push_fact(
@@ -309,7 +364,27 @@ fn summarize_verification(block: &syn::Block, allow_err_return: bool) -> Verific
         summary: VerificationSummary::default(),
     };
     scanner.visit_block(block);
+    // A nested function may report through `Err`, as any other helper.
+    scanner.allow_err_return = true;
+    for nested in used_nested_fns(block) {
+        if is_compile_time_check(&nested.sig, &nested.block) {
+            scanner.summary.direct_verify = true;
+        }
+        scanner.visit_block(&nested.block);
+    }
     scanner.summary
+}
+
+fn summarize_helper(sig: &syn::Signature, block: &syn::Block) -> VerificationSummary {
+    let mut summary = summarize_verification(block, true);
+    summary.direct_verify |= is_compile_time_check(sig, block);
+    summary
+}
+
+fn summarize_macro(mac: &syn::ItemMacro) -> VerificationSummary {
+    let mut summary = VerificationSummary::default();
+    scan_tokens_for_verifiers(mac.mac.tokens.clone(), &mut summary);
+    summary
 }
 
 struct VerificationScanner {
@@ -321,10 +396,9 @@ impl<'ast> Visit<'ast> for VerificationScanner {
     fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if let Some(seg) = mac.path.segments.last()
-            && is_verifying_macro(&seg.ident.to_string())
-        {
-            self.summary.direct_verify = true;
+        if let Some(seg) = mac.path.segments.last() {
+            self.summary.direct_verify |= is_verifying_macro(&seg.ident.to_string());
+            self.summary.called_leaves.insert(macro_key(&seg.ident));
         }
         scan_tokens_for_verifiers(mac.tokens.clone(), &mut self.summary);
         syn::visit::visit_macro(self, mac);
@@ -335,7 +409,10 @@ impl<'ast> Visit<'ast> for VerificationScanner {
             && let Some(seg) = p.path.segments.last()
         {
             let leaf = seg.ident.to_string();
-            if is_verifying_fn_name(&leaf) || (self.allow_err_return && leaf == "Err") {
+            if is_verifying_fn_name(&leaf)
+                || (self.allow_err_return && leaf == "Err")
+                || starts_case_runner(&p.path)
+            {
                 self.summary.direct_verify = true;
             }
             self.summary.called_leaves.insert(leaf);
@@ -345,7 +422,7 @@ impl<'ast> Visit<'ast> for VerificationScanner {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = node.method.to_string();
-        if method == "assert" || is_verifying_fn_name(&method) {
+        if matches!(method.as_str(), "assert" | "debug_assert") || is_verifying_fn_name(&method) {
             self.summary.direct_verify = true;
         }
         self.summary.called_leaves.insert(method);
@@ -366,6 +443,9 @@ fn scan_tokens_for_verifiers(stream: TokenStream, summary: &mut VerificationSumm
                 {
                     summary.direct_verify = true;
                 }
+                if is_mac {
+                    summary.called_leaves.insert(macro_key(&name));
+                }
                 if is_call {
                     summary.called_leaves.insert(name);
                 }
@@ -374,6 +454,13 @@ fn scan_tokens_for_verifiers(stream: TokenStream, summary: &mut VerificationSumm
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
     }
+}
+
+/// `trybuild` and `trycmd` compare every case with its expected output when the value is dropped.
+fn starts_case_runner(path: &syn::Path) -> bool {
+    let mut names = path.segments.iter().rev().map(|seg| &seg.ident);
+    names.next().is_some_and(|name| name == "new")
+        && names.next().is_some_and(|name| name == "TestCases")
 }
 
 fn is_verifying_macro(name: &str) -> bool {
@@ -394,7 +481,9 @@ fn is_verifying_macro(name: &str) -> bool {
 }
 
 fn is_verifying_fn_name(name: &str) -> bool {
-    name.starts_with("assert_")
+    // `unwrap_err` fails the test when the call succeeds.
+    name == "unwrap_err"
+        || name.starts_with("assert_")
         || name.starts_with("check_")
         || name.starts_with("verify_")
         || name.starts_with("expect_")
@@ -450,18 +539,6 @@ fn collect_ident_usage(block: &syn::Block, macros: &[&syn::Macro]) -> IdentUsage
         }
     }
     usage
-}
-
-fn count_stream_idents(stream: TokenStream, counts: &mut BTreeMap<String, usize>) {
-    for token in stream {
-        match token {
-            TokenTree::Ident(ident) => {
-                *counts.entry(ident.to_string()).or_default() += 1;
-            }
-            TokenTree::Group(group) => count_stream_idents(group.stream(), counts),
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
-        }
-    }
 }
 
 struct DefAssignCounter<'a> {

@@ -35,7 +35,7 @@ Exercise the installed `deeplint-rs` binary against disposable Cargo workspaces.
 | `deeplint-rs explain RULE` | Show a rule's scope, default severity, evidence, rationale, positive example, counterexample, possible improvement and limits without opening a project. |
 | `deeplint-rs check --format ndjson` | Write deterministic UTF-8 records to stdout for agents and CI. |
 
-The binary and its analysis engine are Rust. Cargo may be invoked as a subprocess for project metadata, but target build scripts, tests and binaries are not run. The supported input is an ordinary Cargo workspace with local Rust source and manifests. A source file may belong to several targets; analyze each target context separately and deduplicate only identical findings with identical evidence. A file that cannot be assigned to any target produces a diagnostic. `--jobs N` accepts a positive integer; `1` is serial.
+The binary and its analysis engine are Rust. Cargo may be invoked as a subprocess for project metadata, but target build scripts, tests and binaries are not run. A scan leaves `Cargo.lock` as it was: if Cargo has to create or update it to read the metadata, the earlier state is put back. The supported input is an ordinary Cargo workspace with local Rust source and manifests. A source file may belong to several targets; analyze each target context separately and deduplicate only identical findings with identical evidence. A file that cannot be assigned to any target produces a diagnostic. `--jobs N` accepts a positive integer; `1` is serial.
 
 ## Analysis model
 

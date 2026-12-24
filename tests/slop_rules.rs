@@ -799,3 +799,101 @@ fn compare_pairs_all_four_new_rules_across_line_shifts_without_duplicate_identit
     assert_eq!(summary["added"], 0);
     assert_eq!(summary["removed"], 0);
 }
+
+const INDIRECT_ASSERT_LIB: &str = r##"
+pub fn parse(s: &str) -> Result<u8, std::num::ParseIntError> { s.parse() }
+#[cfg(test)]
+mod testutil;
+#[cfg(test)]
+fn run_ui(dir: &str) {
+    fn go(dir: &str) { trybuild::TestCases::new().compile_fail(dir); }
+    go(dir);
+}
+#[cfg(test)]
+fn hollow_run(dir: &str) { println!("{dir}"); }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Rig;
+    macro_rules! parses_to { ($s:expr, $n:expr) => { assert_eq!(parse($s).unwrap(), $n); }; }
+    macro_rules! forwards { ($s:expr) => { parses_to!($s, 1); }; }
+    macro_rules! prints { ($s:expr) => { println!("{:?}", parse($s)); }; }
+    fn needs_send<T: Send>() {}
+    fn unbounded<T>() {}
+    fn through_macro(s: &str) { forwards!(s); }
+
+    #[test]
+    fn error_is_unwrapped() { parse("x").unwrap_err(); }
+    #[test]
+    fn debug_assert_method() { Rig.debug_assert(); }
+    #[test]
+    fn ui_runner() { let t = trybuild::TestCases::new(); t.compile_fail("ui/*.rs"); }
+    #[test]
+    fn helper_beside_production_code() { crate::run_ui("ui"); }
+    #[test]
+    fn local_macro() { parses_to!("1", 1); }
+    #[test]
+    fn macro_calls_macro() { forwards!("1"); }
+    #[test]
+    fn helper_calls_macro() { through_macro("1"); }
+    #[test]
+    fn macro_from_another_test_module() { shared_check!("1"); }
+    #[test]
+    fn bound_check() { needs_send::<u8>(); }
+    #[test]
+    fn nested_bound_check() { fn both(_: impl Send + Sync) {} both(1); }
+    #[test]
+    fn nested_helper_uses_rig() { fn case(n: u8) { Rig.holds(n); } case(1); }
+    #[test]
+    fn nested_handler_is_passed_on() {
+        fn handler(n: u8) { assert!(n > 0); }
+        [1u8].into_iter().for_each(handler);
+    }
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "zero"))]
+    fn conditional_should_panic() { let _ = 1 / parse("0").unwrap(); }
+
+    #[test]
+    fn hollow_macro() { prints!("1"); }
+    #[test]
+    fn hollow_cfg_test_helper() { crate::hollow_run("ui"); }
+    #[test]
+    fn hollow_unbounded() { unbounded::<u8>(); }
+    #[test]
+    fn hollow_nested_helper() { fn case(n: u8) { Rig.touch(n); } case(1); }
+    #[test]
+    fn hollow_uncalled_nested() { fn case(n: u8) { Rig.holds(n); } let _ = parse("1"); }
+    #[test]
+    fn hollow_must_not_panic() { let _ = parse("1"); }
+    #[test]
+    fn hollow_plain_unwrap() { parse("1").unwrap(); }
+}
+"##;
+
+#[test]
+fn weak_test_assertion_sees_indirect_assertions() {
+    let dir = project(INDIRECT_ASSERT_LIB, "");
+    fs::write(
+        dir.path().join("src/testutil.rs"),
+        "pub struct Rig;\nimpl Rig {\n    pub fn holds(&self, n: u8) { assert!(n > 0); }\n    pub fn touch(&self, _: u8) {}\n    pub fn debug_assert(&self) {}\n}\n#[macro_export]\nmacro_rules! shared_check { ($s:expr) => { assert!(!$s.is_empty()); }; }\n",
+    )
+    .unwrap();
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let owners: Vec<&str> = findings(&records, "weak-test-assertion")
+        .iter()
+        .map(|h| h["evidence"]["owner"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        owners,
+        vec![
+            "fixture::tests::hollow_macro",
+            "fixture::tests::hollow_cfg_test_helper",
+            "fixture::tests::hollow_unbounded",
+            "fixture::tests::hollow_nested_helper",
+            "fixture::tests::hollow_uncalled_nested",
+            "fixture::tests::hollow_must_not_panic",
+            "fixture::tests::hollow_plain_unwrap",
+        ]
+    );
+}

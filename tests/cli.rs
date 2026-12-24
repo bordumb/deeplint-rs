@@ -839,3 +839,39 @@ fn densely_linked_modules_do_not_stall_the_cycle_search() {
     assert_eq!(path, ["fixture::b", "fixture::z", "fixture::a"]);
     assert!(started.elapsed().as_secs() < 20);
 }
+
+#[test]
+fn check_leaves_the_lock_file_as_it_was() {
+    let fixture = project("pub fn ok() {}\n", "");
+    let member = fixture.path().join("helper");
+    fs::create_dir_all(member.join("src")).expect("member directory");
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("member manifest");
+    fs::write(member.join("src/lib.rs"), "").expect("member source");
+    let lock = fixture.path().join("Cargo.lock");
+
+    let (exit, _) = run(fixture.path());
+    assert_eq!(exit, 0);
+    assert!(!lock.exists(), "check created a lock file");
+
+    // Valid, but it does not list the dependency added below.
+    let outdated =
+        "# kept as it is\nversion = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n";
+    fs::write(&lock, outdated).expect("lock file");
+    let manifest = fixture.path().join("Cargo.toml");
+    let mut content = fs::read_to_string(&manifest).expect("manifest");
+    content.push_str("[dependencies]\nhelper = { path = \"helper\" }\n[workspace]\n");
+    fs::write(&manifest, content).expect("manifest");
+    let (exit, _) = run(fixture.path());
+    assert_eq!(exit, 0);
+    assert_eq!(fs::read_to_string(&lock).expect("lock file"), outdated);
+
+    // From a member, the lock file of the workspace root is the one at risk.
+    fs::remove_file(&lock).expect("remove lock file");
+    let (exit, _) = run(&member);
+    assert_eq!(exit, 0);
+    assert!(!lock.exists() && !member.join("Cargo.lock").exists());
+}
