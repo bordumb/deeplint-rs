@@ -29,32 +29,32 @@ Scope is `test` for paths containing a `tests` component, `production` otherwise
 ```toml
 [[outcome_policies]]
 name = "Keep committed receipts structured"
-functions = ["capgate_runtime::transport::encode_legacy_reply"]
+functions = ["my_service::transport::encode_legacy_reply"]
 outcome_fields = ["export"]
 receipt_fields = ["receipt"]
 
 [[history_path_policies]]
 name = "Authorization must not load the whole log"
-requests = ["capgate_runtime::authorization::Gateway::authorize_parsed_action_tx"]
-scanners = ["capgate_runtime::state::load_all_records"]
+requests = ["my_service::authorization::Gateway::authorize_parsed_action_tx"]
+scanners = ["my_service::state::load_all_records"]
 
 [review]
-independent_similarity_pairs = [["capgate_runtime::live::decide", "capgate_runtime::replay::decide"]]
+independent_similarity_pairs = [["my_service::live::decide", "my_service::replay::decide"]]
 ```
 
 Names are exact qualified function names, lists and policy names are nonempty, and policy names remain globally unique. Configured symbols must resolve to exactly one selected function; failures are diagnostics. An outcome policy examines only named functions. It matches an `if let Err(...) = VALUE.FIELD` branch for a configured outcome field when that branch returns an `Err(...)` and does not construct a returned value containing a configured receipt field. The finding anchors at the branch, includes its literal source shape and states that a user-supplied policy asserts the outcome is post-commit. It must not claim that syntax proves a commit happened. A plain `Err` unrelated to that field is excluded.
 
 A history path policy treats its scanner names as reviewer-supplied declarations of full-history work. From each request, traverse statically resolved direct calls to selected same-workspace functions; use the shortest path, then lexical order for ties. Include the call sites and the scanner name. Unresolved calls are not guessed as paths. This finding asks for decoded-record counts at several history sizes, and explicitly allows startup replay or bounded verification. It does not claim measured latency.
 
-Similarity exemptions are unordered exact pairs. Validate each pair against the selected function inventory. They do not change thresholds or suppress another pair. The comparison and configured signals should be calibrated against Capgate's saved reports and fixtures; zero default findings is not evidence that the corresponding behavior is absent.
+Similarity exemptions are unordered exact pairs. Validate each pair against the selected function inventory. They do not change thresholds or suppress another pair. The comparison and configured signals should be calibrated against saved reports from real projects and fixtures; zero default findings is not evidence that the corresponding behavior is absent.
 
 ## Verification
 
-Add positive and counterexample installed-binary tests for comparison and each new signal. Preserve deterministic serial/parallel `check` output. Run `cargo test`, `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo build --release`. Re-run the Capgate reports under the same context when calibration changes check output, and state exactly which signals require explicit configuration.
+Add positive and counterexample installed-binary tests for comparison and each new signal. Preserve deterministic serial/parallel `check` output. Run `cargo test`, `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo build --release`. Re-run the saved reports under the same context when calibration changes check output, and state exactly which signals require explicit configuration.
 
 ## Amendment — imported calls, item cfg and size distribution
 
-The Capgate field review exposed three limits that change the result. Treat them as part of this spec:
+A field review exposed three limits that change the result. Treat them as part of this spec:
 
 1. The configured history path resolver follows explicit module imports, aliases and literal glob imports, including a chain of module re-exports such as `use super::*` followed by `use epochs::*`. A glob alone never creates a graph edge; a call edge exists only when the written call resolves to exactly one selected function. Ambiguous names and external targets remain unlinked. Test that a request reaches a scanner through these imports while a same-named function in another module remains separate. Test both an unqualified imported call and its qualified spelling.
 2. Evaluate `#[cfg]` on each inherent and trait method before adding it or its nested facts to the inventory. A false condition excludes the method for that target; an undecidable condition produces a `cfg-unavailable` diagnostic and no finding from it. Test Linux-only methods under macOS and Linux target triples, plus a method with unknown cfg. Outer `impl` cfg continues to apply.

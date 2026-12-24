@@ -341,7 +341,7 @@ fn read_manifest(root: &Path, path: &Path, diagnostics: &mut Vec<Diagnostic>) ->
                     path.strip_prefix(root)
                         .unwrap_or(path)
                         .to_string_lossy()
-                        .to_string(),
+                        .replace('\\', "/"),
                 ),
             ));
             None
