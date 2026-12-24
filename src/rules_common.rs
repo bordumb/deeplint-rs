@@ -1,8 +1,11 @@
 use crate::config::Config;
 use crate::model::{Context, Finding, Function, Severity, Site};
 use crate::source::Inventory;
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use syn::visit::Visit;
 
 #[derive(Clone)]
 pub(crate) struct Edge {
@@ -322,5 +325,147 @@ fn resolve_imported_path(
             }
         }
         prefix_path = namespace;
+    }
+}
+
+pub(crate) type ModuleAliasMap = BTreeMap<(String, String, String), BTreeSet<String>>;
+
+pub(crate) fn build_module_aliases(inv: &Inventory) -> ModuleAliasMap {
+    let mut map: ModuleAliasMap = BTreeMap::new();
+    for import in &inv.imports {
+        if let Some(alias) = &import.alias {
+            let dest = if import.raw.starts_with("crate::")
+                || import.raw.starts_with("self::")
+                || import.raw.starts_with("super::")
+            {
+                resolve_path(&import.from, &import.raw)
+            } else {
+                import.raw.clone()
+            };
+            map.entry((import.target.clone(), import.from.clone(), alias.clone()))
+                .or_default()
+                .insert(dest);
+        }
+    }
+    map
+}
+
+pub(crate) fn resolve_type_or_call(
+    target: &str,
+    module: &str,
+    raw: &str,
+    aliases: &ModuleAliasMap,
+) -> String {
+    if raw.starts_with("crate::") || raw.starts_with("self::") || raw.starts_with("super::") {
+        return resolve_path(module, raw);
+    }
+    if let Some((head, tail)) = raw.split_once("::") {
+        if let Some(dests) =
+            aliases.get(&(target.to_string(), module.to_string(), head.to_string()))
+            && dests.len() == 1
+            && let Some(dest) = dests.iter().next()
+        {
+            return format!("{dest}::{tail}");
+        }
+    } else if let Some(dests) =
+        aliases.get(&(target.to_string(), module.to_string(), raw.to_string()))
+        && dests.len() == 1
+        && let Some(dest) = dests.iter().next()
+    {
+        return dest.clone();
+    }
+    raw.to_string()
+}
+
+pub(crate) fn is_exempt_similarity_pair(left: &str, right: &str, config: &Config) -> bool {
+    config
+        .review
+        .independent_similarity_pairs
+        .iter()
+        .any(|pair| (pair[0] == left && pair[1] == right) || (pair[1] == left && pair[0] == right))
+}
+
+pub(crate) fn normalized(f: &Function) -> Vec<String> {
+    let bindings = normalized_bindings(f);
+    let mut out = vec!["openBrace".to_string()];
+    for statement in own_statements(f) {
+        token_sequence(statement.to_token_stream(), &bindings, &mut out);
+    }
+    out.push("close".to_string());
+    out
+}
+
+pub(crate) fn own_statements(f: &Function) -> Vec<&syn::Stmt> {
+    f.body
+        .stmts
+        .iter()
+        .filter(|statement| {
+            if matches!(statement, syn::Stmt::Item(syn::Item::Fn(_))) {
+                return false;
+            }
+            let mut closures = ClosurePresence(false);
+            closures.visit_stmt(statement);
+            !closures.0
+        })
+        .collect()
+}
+
+struct ClosurePresence(bool);
+impl<'ast> Visit<'ast> for ClosurePresence {
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
+        self.0 = true;
+    }
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+}
+
+pub(crate) fn normalized_bindings(f: &Function) -> BTreeMap<String, String> {
+    let mut bindings: BTreeMap<String, String> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.clone(), format!("param{i}")))
+        .collect();
+    let mut locals = LocalBindings::default();
+    locals.visit_block(&f.body);
+    for (position, name) in locals.names.iter().enumerate() {
+        bindings
+            .entry(name.clone())
+            .or_insert_with(|| format!("local{position}"));
+    }
+    bindings
+}
+
+#[derive(Default)]
+struct LocalBindings {
+    names: Vec<String>,
+}
+impl<'ast> Visit<'ast> for LocalBindings {
+    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+        self.names.push(node.ident.to_string());
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+}
+
+pub(crate) fn token_sequence(
+    stream: TokenStream,
+    bindings: &BTreeMap<String, String>,
+    out: &mut Vec<String>,
+) {
+    for token in stream {
+        match token {
+            TokenTree::Ident(i) => out.push(
+                bindings
+                    .get(&i.to_string())
+                    .cloned()
+                    .unwrap_or_else(|| i.to_string()),
+            ),
+            TokenTree::Group(g) => {
+                out.push(format!("open{:?}", g.delimiter()));
+                token_sequence(g.stream(), bindings, out);
+                out.push("close".into());
+            }
+            _ => out.push(token.to_string()),
+        }
     }
 }

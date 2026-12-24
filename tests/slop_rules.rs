@@ -1,0 +1,660 @@
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+const BOOLEAN_STATE_FIXTURE: &str = r#"
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct Connection {
+    is_connected: bool,
+    is_authenticated: bool,
+    is_closing: bool,
+    session_token: Option<String>,
+}
+
+impl Connection {
+    pub fn authenticate(&mut self, token: String) {
+        self.is_connected = true;
+        self.is_authenticated = true;
+        self.session_token = Some(token);
+    }
+    pub fn begin_close(&mut self) {
+        self.is_closing = true;
+    }
+}
+
+pub struct AtomicLifecycle {
+    started: AtomicBool,
+    draining: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl AtomicLifecycle {
+    pub fn drain(&self) {
+        self.started.store(true, Ordering::SeqCst);
+        self.draining.fetch_or(true, Ordering::SeqCst);
+    }
+}
+
+pub struct ValueTransition {
+    queued: bool,
+    running: bool,
+    finished: bool,
+}
+
+impl ValueTransition {
+    pub fn start(self) -> Self {
+        Self { queued: false, running: true, ..self }
+    }
+}
+
+pub struct ImmutableSnapshot {
+    pub is_connected: bool,
+    pub is_authenticated: bool,
+    pub is_closing: bool,
+}
+
+pub struct TwoFlagPair {
+    is_connected: bool,
+    is_closing: bool,
+}
+
+impl TwoFlagPair {
+    pub fn flip(&mut self) {
+        self.is_connected = true;
+        self.is_closing = false;
+    }
+}
+
+pub struct SingleMutableFlag {
+    ready: bool,
+    archived: bool,
+    pinned: bool,
+}
+
+impl SingleMutableFlag {
+    pub fn mark_ready(&mut self) {
+        self.ready = true;
+    }
+}
+
+pub struct ClientBuilder {
+    tls: bool,
+    retry: bool,
+    compression: bool,
+}
+
+impl ClientBuilder {
+    pub fn enable_all(&mut self) {
+        self.tls = true;
+        self.retry = true;
+        self.compression = true;
+    }
+}
+"#;
+
+const WILDCARD_DOMAIN_LIB: &str = r#"
+pub mod policy {
+    pub enum Decision {
+        Allow,
+        Observe,
+        Throttle,
+        Deny,
+    }
+
+    #[non_exhaustive]
+    pub enum WireVersion {
+        V1,
+        V2,
+        V3,
+        V4,
+    }
+
+    pub enum PolicyError {
+        Expired,
+        Revoked,
+        Malformed,
+        UnknownSuite,
+    }
+}
+pub use policy::Decision;
+"#;
+
+const WILDCARD_APP_LIB: &str = r#"
+use domain::Decision;
+use domain::policy::{PolicyError, WireVersion};
+
+pub enum LocalStage {
+    Queued,
+    Running,
+    Paused,
+    Done,
+}
+
+impl LocalStage {
+    pub fn step_weight(&self) -> u8 {
+        match self {
+            Self::Queued => 1,
+            Self::Running => 2,
+            _ => 0,
+        }
+    }
+}
+
+pub fn is_permitted(d: Decision) -> bool {
+    match d {
+        Decision::Allow => true,
+        Decision::Observe => true,
+        other => {
+            let _ = other;
+            false
+        }
+    }
+}
+
+pub fn exhaustive(s: LocalStage) -> u8 {
+    match s {
+        LocalStage::Queued => 1,
+        LocalStage::Running => 2,
+        LocalStage::Paused => 3,
+        LocalStage::Done => 4,
+    }
+}
+
+pub fn single_variant(s: LocalStage) -> bool {
+    match s {
+        LocalStage::Running => true,
+        _ => false,
+    }
+}
+
+pub fn macro_predicate(s: LocalStage) -> bool {
+    matches!(s, LocalStage::Queued | LocalStage::Running)
+}
+
+pub fn exempt_matches(
+    v: WireVersion,
+    err: PolicyError,
+    io_kind: std::io::ErrorKind,
+    opt: Option<LocalStage>,
+) -> u8 {
+    let a = match v {
+        WireVersion::V1 => 1,
+        WireVersion::V2 => 2,
+        _ => 0,
+    };
+    let b = match err {
+        PolicyError::Expired => 1,
+        PolicyError::Revoked => 2,
+        _ => 0,
+    };
+    let c = match io_kind {
+        std::io::ErrorKind::NotFound => 1,
+        std::io::ErrorKind::PermissionDenied => 2,
+        _ => 0,
+    };
+    let d = match opt {
+        Some(LocalStage::Queued) => 1,
+        Some(LocalStage::Running) => 2,
+        _ => 0,
+    };
+    a + b + c + d
+}
+"#;
+
+const WEAK_TEST_FIXTURE: &str = r#"
+pub fn parse_port(input: &str) -> Result<u16, &'static str> {
+    if input.is_empty() {
+        return Err("empty");
+    }
+    input.parse::<u16>().map_err(|_| "invalid-number")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf_verifier(actual: u16, expected: u16) {
+        assert_eq!(actual, expected);
+    }
+
+    fn run_verified_case(raw: &str, expected: u16) {
+        let port = parse_port(raw).unwrap();
+        leaf_verifier(port, expected);
+    }
+
+    fn trial_helper(raw: &str) -> Result<(), &'static str> {
+        let p = parse_port(raw)?;
+        if p == 0 {
+            return Err("zero-port");
+        }
+        Ok(())
+    }
+
+    struct Rig;
+    impl Rig {
+        fn reject(&self, raw: &str) {
+            assert_eq!(parse_port(raw), Err("empty"));
+        }
+    }
+
+    #[test]
+    fn delegates_to_fixture_impl_method() {
+        let rig = Rig;
+        rig.reject("");
+    }
+
+    #[test]
+    fn hollow_unwrap_smoke() {
+        let port = parse_port("8080").unwrap();
+        let _ = port + 1;
+    }
+
+    #[test]
+    fn opaque_error_check() {
+        assert!(parse_port("").is_err());
+        let res = parse_port("abc");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn tautological_checks() {
+        let items = vec![80u16, 443u16];
+        assert_eq!(items.len(), items.len());
+        assert!(items.len() >= 0);
+    }
+
+    #[test]
+    fn delegates_to_helper_chain() {
+        run_verified_case("443", 443);
+    }
+
+    #[test]
+    fn delegates_to_result_trial() {
+        trial_helper("8080").unwrap();
+    }
+
+    #[test]
+    #[should_panic]
+    fn panics_on_bad_input() {
+        let _ = parse_port("").unwrap();
+    }
+
+    #[test]
+    fn result_signature_test() -> Result<(), &'static str> {
+        let _ = parse_port("80")?;
+        Ok(())
+    }
+
+    #[test]
+    fn inspects_error_reason() {
+        let res = parse_port("");
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err(), "empty");
+    }
+
+    #[test]
+    fn test_partial_eq_reflexivity() {
+        let port = 8080u16;
+        assert_eq!(port, port);
+    }
+}
+"#;
+
+const MICRO_HELPER_FIXTURE: &str = r#"
+pub mod ingress {
+    pub fn sanitize_header_tag(raw_tag: &str, max_len: usize) -> Option<String> {
+        let trimmed = raw_tag.trim();
+        if trimmed.is_empty() || trimmed.len() > max_len {
+            return None;
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        Some(normalized)
+    }
+
+    pub fn sanitize_local_copy(input: &str, limit: usize) -> Option<String> {
+        let clean = input.trim();
+        if clean.is_empty() || clean.len() > limit {
+            return None;
+        }
+        let lower = clean.to_ascii_lowercase();
+        Some(lower)
+    }
+
+    pub struct TagA(String);
+    impl TagA {
+        pub fn from_raw(raw: &str, max_len: usize) -> Option<Self> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > max_len {
+                return None;
+            }
+            let normalized = trimmed.to_ascii_lowercase();
+            Some(Self(normalized))
+        }
+    }
+}
+
+pub mod egress {
+    pub fn normalize_audit_label(value: &str, bound: usize) -> Option<String> {
+        let stripped = value.trim();
+        if stripped.is_empty() || stripped.len() > bound {
+            return None;
+        }
+        let canonical = stripped.to_ascii_lowercase();
+        Some(canonical)
+    }
+
+    pub fn uppercase_audit_label(value: &str, bound: usize) -> Option<String> {
+        let stripped = value.trim();
+        if stripped.is_empty() || stripped.len() > bound {
+            return None;
+        }
+        let canonical = stripped.to_ascii_uppercase();
+        Some(canonical)
+    }
+
+    pub struct TagB(String);
+    impl TagB {
+        pub fn from_raw(raw: &str, max_len: usize) -> Option<Self> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > max_len {
+                return None;
+            }
+            let normalized = trimmed.to_ascii_lowercase();
+            Some(Self(normalized))
+        }
+    }
+}
+"#;
+
+fn project(source: &str, config: &str) -> TempDir {
+    let dir = TempDir::new().expect("temporary project");
+    fs::create_dir_all(dir.path().join("src")).expect("source directory");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("manifest");
+    fs::write(dir.path().join("src/lib.rs"), source).expect("source");
+    fs::write(dir.path().join("deeplint.toml"), config).expect("configuration");
+    dir
+}
+
+fn run_raw(root: &Path, args: &[&str]) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_deeplint-rs"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("run binary");
+    (
+        output.status.code().expect("exit status"),
+        String::from_utf8(output.stdout).expect("utf8 output"),
+    )
+}
+
+fn run(root: &Path) -> (i32, Vec<Value>) {
+    let (code, stdout) = run_raw(root, &["check", "--format", "ndjson"]);
+    let records = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON record"))
+        .collect();
+    (code, records)
+}
+
+fn findings<'a>(records: &'a [Value], rule: &str) -> Vec<&'a Value> {
+    records
+        .iter()
+        .filter(|r| r["type"] == "finding" && r["rule"] == rule)
+        .collect()
+}
+
+fn setup_wildcard_workspace() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("crates/domain/src")).unwrap();
+    fs::create_dir_all(dir.path().join("crates/app/src")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/domain\", \"crates/app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/domain/Cargo.toml"),
+        "[package]\nname = \"domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/domain/src/lib.rs"),
+        WILDCARD_DOMAIN_LIB,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndomain = { path = \"../domain\" }\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("crates/app/src/lib.rs"), WILDCARD_APP_LIB).unwrap();
+    fs::write(dir.path().join("deeplint.toml"), "").unwrap();
+    dir
+}
+
+#[test]
+fn explain_supports_all_four_anti_slop_rules() {
+    let dir = project("pub fn ok() {}\n", "");
+    for rule in [
+        "boolean-state-machine",
+        "wildcard-internal-enum-match",
+        "weak-test-assertion",
+        "micro-helper-duplication",
+    ] {
+        let (code, stdout) = run_raw(dir.path(), &["explain", rule]);
+        assert_eq!(code, 0, "explain failed for {rule}");
+        assert!(stdout.contains(rule), "explain output missing {rule}");
+    }
+}
+
+#[test]
+fn boolean_state_machine_flags_mutated_flag_bags_and_ignores_dtos_or_immutable() {
+    let dir = project(BOOLEAN_STATE_FIXTURE, "");
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let hits = findings(&records, "boolean-state-machine");
+    let owners: Vec<&str> = hits
+        .iter()
+        .map(|h| h["evidence"]["owner"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        owners,
+        vec![
+            "fixture::Connection",
+            "fixture::AtomicLifecycle",
+            "fixture::ValueTransition",
+        ]
+    );
+    assert_eq!(
+        hits[0]["evidence"]["mutated_fields"],
+        serde_json::json!(["is_connected", "is_authenticated", "is_closing"])
+    );
+    assert_eq!(
+        hits[0]["evidence"]["option_fields"],
+        serde_json::json!(["session_token"])
+    );
+    assert_eq!(
+        hits[1]["evidence"]["mutated_fields"],
+        serde_json::json!(["started", "draining"])
+    );
+}
+
+#[test]
+fn boolean_state_machine_respects_review_thresholds() {
+    let dir_high = project(
+        BOOLEAN_STATE_FIXTURE,
+        "[review]\nboolean_state_fields = 4\n",
+    );
+    let (exit_high, records_high) = run(dir_high.path());
+    assert_eq!(exit_high, 0);
+    assert!(findings(&records_high, "boolean-state-machine").is_empty());
+
+    let dir_zero = project(
+        BOOLEAN_STATE_FIXTURE,
+        "[review]\nboolean_state_fields = 0\n",
+    );
+    let (exit_zero, records_zero) = run(dir_zero.path());
+    assert_eq!(exit_zero, 2);
+    assert!(
+        records_zero
+            .iter()
+            .any(|r| r["type"] == "diagnostic" && r["code"] == "invalid-review-threshold")
+    );
+}
+
+#[test]
+fn wildcard_internal_enum_match_flags_partial_catchalls_and_ignores_counterexamples() {
+    let dir = setup_wildcard_workspace();
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let hits = findings(&records, "wildcard-internal-enum-match");
+    assert_eq!(hits.len(), 2, "unexpected findings: {hits:?}");
+
+    assert_eq!(hits[0]["evidence"]["owner"], "app::LocalStage::step_weight");
+    assert_eq!(hits[0]["evidence"]["resolved_type"], "app::LocalStage");
+    assert_eq!(
+        hits[0]["evidence"]["matched_variants"],
+        serde_json::json!(["Queued", "Running"])
+    );
+    assert_eq!(
+        hits[0]["evidence"]["omitted_variants"],
+        serde_json::json!(["Paused", "Done"])
+    );
+
+    assert_eq!(hits[1]["evidence"]["owner"], "app::is_permitted");
+    assert_eq!(
+        hits[1]["evidence"]["resolved_type"],
+        "domain::policy::Decision"
+    );
+    assert_eq!(
+        hits[1]["evidence"]["omitted_variants"],
+        serde_json::json!(["Throttle", "Deny"])
+    );
+}
+
+#[test]
+fn weak_test_assertion_detects_hollow_opaque_and_tautological_tests() {
+    let dir = project(WEAK_TEST_FIXTURE, "");
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(
+        dir.path().join("tests/integration.rs"),
+        "#[test]\nfn integration_hollow_test() {\n    let v = \"42\".parse::<u32>().unwrap();\n    let _ = v * 2;\n}\n#[test]\nfn integration_valid_test() {\n    assert_eq!(\"42\".parse::<u32>().unwrap(), 42);\n}\n",
+    )
+    .unwrap();
+
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let hits = findings(&records, "weak-test-assertion");
+    let triples: Vec<(&str, &str, &str)> = hits
+        .iter()
+        .map(|h| {
+            (
+                h["evidence"]["owner"].as_str().unwrap(),
+                h["evidence"]["kind"].as_str().unwrap(),
+                h["evidence"]["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        triples,
+        vec![
+            (
+                "fixture::tests::hollow_unwrap_smoke",
+                "no-assertion",
+                "fn hollow_unwrap_smoke"
+            ),
+            (
+                "fixture::tests::opaque_error_check",
+                "opaque-error-assertion",
+                "parse_port(\"\").is_err()"
+            ),
+            (
+                "fixture::tests::opaque_error_check",
+                "opaque-error-assertion",
+                "res.is_err()"
+            ),
+            (
+                "fixture::tests::tautological_checks",
+                "tautological-assertion",
+                "assert_eq!(items.len(), items.len())"
+            ),
+            (
+                "fixture::tests::tautological_checks",
+                "tautological-assertion",
+                "assert!(items.len()>=0)"
+            ),
+            (
+                "integration::integration_hollow_test",
+                "no-assertion",
+                "fn integration_hollow_test"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn micro_helper_duplication_catches_cross_module_clones_and_honors_exemptions() {
+    let dir = project(MICRO_HELPER_FIXTURE, "");
+    let (exit, records) = run(dir.path());
+    assert_eq!(exit, 0);
+    let hits = findings(&records, "micro-helper-duplication");
+    assert_eq!(hits.len(), 2, "unexpected micro-helper hits: {hits:?}");
+    assert_eq!(hits[0]["evidence"]["statement_count"], 4);
+    assert!(hits[0]["evidence"]["token_count"].as_u64().unwrap() >= 24);
+
+    fs::write(
+        dir.path().join("deeplint.toml"),
+        "[rules]\nmicro-helper-duplication = \"error\"\n[review]\nindependent_similarity_pairs = [\n  [\"fixture::ingress::sanitize_header_tag\", \"fixture::egress::normalize_audit_label\"],\n  [\"fixture::ingress::sanitize_local_copy\", \"fixture::egress::normalize_audit_label\"]\n]\n",
+    )
+    .unwrap();
+    let (exempt_exit, exempt_records) = run(dir.path());
+    assert_eq!(exempt_exit, 0);
+    assert!(findings(&exempt_records, "micro-helper-duplication").is_empty());
+}
+
+#[test]
+fn compare_pairs_all_four_new_rules_across_line_shifts_without_duplicate_identities() {
+    let combined = format!(
+        "{BOOLEAN_STATE_FIXTURE}\n{WEAK_TEST_FIXTURE}\n{MICRO_HELPER_FIXTURE}\npub enum Stage {{ A, B, C, D }}\npub fn stage_num(s: Stage) -> u8 {{ match s {{ Stage::A => 1, Stage::B => 2, _ => 0 }} }}\n"
+    );
+    let dir = project(&combined, "");
+    let (_, base_ndjson) = run_raw(dir.path(), &["check", "--format", "ndjson"]);
+    let base_report = dir.path().join("base.ndjson");
+    let cand_report = dir.path().join("cand.ndjson");
+    fs::write(&base_report, &base_ndjson).unwrap();
+
+    let shifted = format!("// comment 1\n// comment 2\n{combined}");
+    fs::write(dir.path().join("src/lib.rs"), shifted).unwrap();
+    let (_, cand_ndjson) = run_raw(dir.path(), &["check", "--format", "ndjson"]);
+    fs::write(&cand_report, &cand_ndjson).unwrap();
+
+    let (cmp_exit, cmp_stdout) = run_raw(
+        dir.path(),
+        &[
+            "compare",
+            base_report.to_str().unwrap(),
+            cand_report.to_str().unwrap(),
+            "--format",
+            "ndjson",
+        ],
+    );
+    assert_eq!(cmp_exit, 0, "compare failed: {cmp_stdout}");
+    let cmp_records: Vec<Value> = cmp_stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let summary = cmp_records
+        .iter()
+        .find(|r| r["type"] == "comparison-summary")
+        .expect("comparison-summary");
+    assert_eq!(summary["persistent"], 11);
+    assert_eq!(summary["added"], 0);
+    assert_eq!(summary["removed"], 0);
+}

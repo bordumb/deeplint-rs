@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::model::{Context, Coupling, Finding, Function, Site, StructureSnapshot};
 use crate::rules_common::{
-    Edge, ImportScopes, emit, module_display, prefix, resolve_path, resolved_call, span_site,
-    unique_functions,
+    Edge, ImportScopes, ModuleAliasMap, build_module_aliases, emit, module_display, prefix,
+    resolve_type_or_call, resolved_call, span_site, unique_functions,
 };
 use crate::source::Inventory;
 use quote::ToTokens;
@@ -36,6 +36,7 @@ pub(crate) fn evaluate_extended(
     blocking_in_async(inv, &aliases, config, context, out);
     kitchen_sink_traits(inv, config, context, out);
     test_isolation_hazards(inv, config, context, out);
+    crate::rules_slop::evaluate_slop(inv, &aliases, &imports, config, context, out);
 }
 
 pub(crate) fn build_structure_snapshot(inv: &Inventory, edges: &[Edge]) -> StructureSnapshot {
@@ -90,50 +91,6 @@ pub(crate) fn build_structure_snapshot(inv: &Inventory, edges: &[Edge]) -> Struc
             .or_default() += 1;
     }
     snapshot
-}
-
-type ModuleAliasMap = BTreeMap<(String, String, String), BTreeSet<String>>;
-
-fn build_module_aliases(inv: &Inventory) -> ModuleAliasMap {
-    let mut map: ModuleAliasMap = BTreeMap::new();
-    for import in &inv.imports {
-        if let Some(alias) = &import.alias {
-            let dest = if import.raw.starts_with("crate::")
-                || import.raw.starts_with("self::")
-                || import.raw.starts_with("super::")
-            {
-                resolve_path(&import.from, &import.raw)
-            } else {
-                import.raw.clone()
-            };
-            map.entry((import.target.clone(), import.from.clone(), alias.clone()))
-                .or_default()
-                .insert(dest);
-        }
-    }
-    map
-}
-
-fn resolve_type_or_call(target: &str, module: &str, raw: &str, aliases: &ModuleAliasMap) -> String {
-    if raw.starts_with("crate::") || raw.starts_with("self::") || raw.starts_with("super::") {
-        return resolve_path(module, raw);
-    }
-    if let Some((head, tail)) = raw.split_once("::") {
-        if let Some(dests) =
-            aliases.get(&(target.to_string(), module.to_string(), head.to_string()))
-            && dests.len() == 1
-            && let Some(dest) = dests.iter().next()
-        {
-            return format!("{dest}::{tail}");
-        }
-    } else if let Some(dests) =
-        aliases.get(&(target.to_string(), module.to_string(), raw.to_string()))
-        && dests.len() == 1
-        && let Some(dest) = dests.iter().next()
-    {
-        return dest.clone();
-    }
-    raw.to_string()
 }
 
 fn transitive_crate_deps(

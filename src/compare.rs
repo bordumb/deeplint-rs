@@ -193,6 +193,7 @@ fn measurements(finding: &Finding) -> Value {
             "call_line",
             "discard_line",
             "branch_line",
+            "arm_line",
             "line",
         ] {
             fields.remove(key);

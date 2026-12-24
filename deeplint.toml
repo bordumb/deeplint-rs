@@ -17,8 +17,8 @@ allowed = ["deeplint_rs::model"]
 
 [[module_policies]]
 name = "Keep source adapters independent of rule evaluation"
-modules = ["deeplint_rs::source", "deeplint_rs::source_facts"]
-allowed = ["deeplint_rs::model", "deeplint_rs::source_facts"]
+modules = ["deeplint_rs::source", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts"]
+allowed = ["deeplint_rs::model", "deeplint_rs::source_facts", "deeplint_rs::source_test_facts"]
 
 [[module_policies]]
 name = "Keep rules_common a pure leaf for rule evaluators"
@@ -26,6 +26,11 @@ modules = ["deeplint_rs::rules_common"]
 allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source"]
 
 [[module_policies]]
+name = "Keep rules_slop acyclic with rules and rules_extended"
+modules = ["deeplint_rs::rules_slop"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules_common"]
+
+[[module_policies]]
 name = "Keep rules_extended acyclic with rules"
 modules = ["deeplint_rs::rules_extended"]
-allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules_common"]
+allowed = ["deeplint_rs::model", "deeplint_rs::config", "deeplint_rs::source", "deeplint_rs::rules_common", "deeplint_rs::rules_slop"]

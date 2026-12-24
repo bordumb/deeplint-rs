@@ -977,7 +977,11 @@ pub(crate) fn collect_test_hazards_items(
     }
 }
 
-fn out_of_line_mod_file(path: &Path, base: &Path, item: &syn::ItemMod) -> std::path::PathBuf {
+pub(crate) fn out_of_line_mod_file(
+    path: &Path,
+    base: &Path,
+    item: &syn::ItemMod,
+) -> std::path::PathBuf {
     for attr in &item.attrs {
         if attr.path().is_ident("path")
             && let syn::Meta::NameValue(nv) = &attr.meta
@@ -1177,4 +1181,54 @@ pub(crate) fn workspace_root_dependencies(root: &Path) -> BTreeSet<String> {
         deps.insert(pkg.to_string());
     }
     deps
+}
+
+pub(crate) fn is_bool_state_field_type(ty: &syn::Type) -> bool {
+    let syn::Type::Path(tp) = ty else {
+        return false;
+    };
+    tp.qself.is_none()
+        && tp.path.segments.last().is_some_and(|seg| {
+            matches!(seg.arguments, syn::PathArguments::None)
+                && (seg.ident == "bool" || seg.ident == "AtomicBool")
+        })
+}
+
+pub(crate) fn is_config_or_builder_struct(ident: &syn::Ident, attrs: &[syn::Attribute]) -> bool {
+    let name = ident.to_string();
+    let dto_suffix = [
+        "Config", "Options", "Opts", "Settings", "Builder", "Flags", "Args", "Cli", "Params",
+        "Context", "Ctx", "Scope",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix));
+    dto_suffix || attrs.iter().any(has_dto_derive)
+}
+
+fn has_dto_derive(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("derive") {
+        return false;
+    }
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    let Ok(paths) = syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+    else {
+        return false;
+    };
+    paths.iter().any(|path| {
+        path.segments.last().is_some_and(|seg| {
+            matches!(
+                seg.ident.to_string().as_str(),
+                "Parser" | "Args" | "Subcommand" | "Deserialize"
+            )
+        })
+    })
+}
+
+pub(crate) fn has_non_exhaustive(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("non_exhaustive"))
 }

@@ -330,6 +330,46 @@ pub const RULES: &[RuleSpec] = &[
         "Measure decoded records at increasing history sizes before changing the path.",
         "The policy asserts scanner meaning; the tool does not measure latency."
     ),
+    rule!(
+        "boolean-state-machine",
+        Severity::Advisory,
+        "non-test structs with multiple mutated boolean flags",
+        "Tracking lifecycle phases across independent boolean flags allows invalid combinations that an enum would rule out.",
+        "A struct declares three or more bool or AtomicBool fields and module functions mutate at least two of them.",
+        "A CLI/Deserialize config struct or immutable fact struct whose booleans are set once at construction is exempt.",
+        "Replace mutually dependent lifecycle flags with a state enum carrying variant-specific data.",
+        "Orthogonal runtime toggles that vary independently may legitimately remain separate booleans."
+    ),
+    rule!(
+        "wildcard-internal-enum-match",
+        Severity::Advisory,
+        "non-test match expressions over workspace-defined enums",
+        "A catch-all wildcard arm on an internal enum silences compiler exhaustiveness checks when new variants are added.",
+        "A match over a workspace enum handles two or more variants and falls back to _ while omitting remaining variants.",
+        "Exhaustive matches, single-variant extractors, #[non_exhaustive] enums, *Error enums, and external enums are exempt.",
+        "Match every workspace enum variant explicitly so future variants are checked at every dispatch site.",
+        "Intentional default fallbacks over broad internal catalogs may retain an explicit wildcard."
+    ),
+    rule!(
+        "weak-test-assertion",
+        Severity::Advisory,
+        "test functions in integration tests and #[cfg(test)] modules",
+        "Tests without assertions, uninspected .is_err() checks, or tautologies can pass while the guarded behavior is broken.",
+        "A #[test] only calls unwrap(), checks foo().is_err() without inspecting the error, or asserts x.len() >= 0.",
+        "Tests delegating to assertion helpers, matching specific error variants, or marked #[should_panic] are exempt.",
+        "Assert concrete output properties and match specific expected error variants or codes.",
+        "Intentional smoke tests that only verify non-panicking construction may be retained or ignored per file."
+    ),
+    rule!(
+        "micro-helper-duplication",
+        Severity::Advisory,
+        "small production free functions across distinct modules",
+        "Agents frequently re-invent 3-to-7-statement utility helpers per file instead of reusing an existing workspace helper.",
+        "Two free functions in different modules have identical normalized syntax below function-similarity's 8-statement floor.",
+        "Same-module helpers, &self methods, trait impls, 1-2 statement wrappers, and helpers with differing calls are exempt.",
+        "Extract or reuse one shared utility helper when both sites own the same representation rule.",
+        "Deliberately decoupled crates or independent boundary parsers may keep separate small helpers."
+    ),
 ];
 
 #[derive(Default, Deserialize)]
@@ -407,6 +447,8 @@ pub struct Review {
     pub module_hub_fan_in: Option<usize>,
     pub module_hub_fan_out: Option<usize>,
     pub kitchen_sink_trait_methods: Option<usize>,
+    pub boolean_state_fields: Option<usize>,
+    pub wildcard_enum_max_variants: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -817,6 +859,13 @@ fn validate_review(review: &Review) -> Result<(), Diagnostic> {
         return Err(Diagnostic::new(
             "invalid-review-threshold",
             "kitchen_sink_trait_methods must be a positive integer",
+            Some("deeplint.toml".into()),
+        ));
+    }
+    if review.boolean_state_fields == Some(0) || review.wildcard_enum_max_variants == Some(0) {
+        return Err(Diagnostic::new(
+            "invalid-review-threshold",
+            "boolean_state_fields and wildcard_enum_max_variants must be positive integers",
             Some("deeplint.toml".into()),
         ));
     }

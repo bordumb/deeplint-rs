@@ -1,12 +1,13 @@
 use crate::config::Config;
 use crate::model::{Context, Finding, Function, Import, StructureSnapshot};
 use crate::rules_common::{
-    Edge, FunctionMap, ImportScopes, emit, module_display, module_target, prefix, resolve_path,
-    resolved_call, span_site, unique_functions,
+    Edge, FunctionMap, ImportScopes, emit, is_exempt_similarity_pair, module_display,
+    module_target, normalized, normalized_bindings, own_statements, prefix, resolve_path,
+    resolved_call, span_site, token_sequence, unique_functions,
 };
 use crate::rules_extended;
 use crate::source::Inventory;
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::TokenTree;
 use quote::ToTokens;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1307,15 +1308,7 @@ fn scored_pairs<'a>(
     for (left, right) in pairs {
         let (a_function, a) = &candidates[left];
         let (b_function, b) = &candidates[right];
-        let exempt = config
-            .review
-            .independent_similarity_pairs
-            .iter()
-            .any(|pair| {
-                (pair[0] == a_function.name && pair[1] == b_function.name)
-                    || (pair[1] == a_function.name && pair[0] == b_function.name)
-            });
-        if exempt {
+        if is_exempt_similarity_pair(&a_function.name, &b_function.name, config) {
             continue;
         }
         let ratio = a.len().min(b.len()) as f64 / a.len().max(b.len()) as f64;
@@ -1376,68 +1369,6 @@ fn similarity(inv: &Inventory, config: &Config, context: &Context, out: &mut Vec
     let pairs = candidate_pairs(&candidates);
     let matches = scored_pairs(&candidates, pairs, config);
     emit_similarity_matches(matches, config, context, out);
-}
-
-fn normalized(f: &Function) -> Vec<String> {
-    let bindings = normalized_bindings(f);
-    let mut out = vec!["openBrace".to_string()];
-    for statement in own_statements(f) {
-        token_sequence(statement.to_token_stream(), &bindings, &mut out);
-    }
-    out.push("close".to_string());
-    out
-}
-
-fn own_statements(f: &Function) -> Vec<&syn::Stmt> {
-    f.body
-        .stmts
-        .iter()
-        .filter(|statement| {
-            if matches!(statement, syn::Stmt::Item(syn::Item::Fn(_))) {
-                return false;
-            }
-            let mut closures = ClosurePresence(false);
-            closures.visit_stmt(statement);
-            !closures.0
-        })
-        .collect()
-}
-
-struct ClosurePresence(bool);
-impl<'ast> Visit<'ast> for ClosurePresence {
-    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
-        self.0 = true;
-    }
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
-}
-
-fn normalized_bindings(f: &Function) -> BTreeMap<String, String> {
-    let mut bindings: BTreeMap<String, String> = f
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.clone(), format!("param{i}")))
-        .collect();
-    let mut locals = LocalBindings::default();
-    locals.visit_block(&f.body);
-    for (position, name) in locals.names.iter().enumerate() {
-        bindings
-            .entry(name.clone())
-            .or_insert_with(|| format!("local{position}"));
-    }
-    bindings
-}
-
-#[derive(Default)]
-struct LocalBindings {
-    names: Vec<String>,
-}
-impl<'ast> Visit<'ast> for LocalBindings {
-    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-        self.names.push(node.ident.to_string());
-    }
-    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
 }
 
 fn matching_statements(left: &Function, right: &Function) -> Vec<Value> {
@@ -1516,25 +1447,6 @@ fn collect_literals(token: TokenTree, out: &mut BTreeSet<String>) {
             }
         }
         _ => {}
-    }
-}
-
-fn token_sequence(stream: TokenStream, bindings: &BTreeMap<String, String>, out: &mut Vec<String>) {
-    for token in stream {
-        match token {
-            TokenTree::Ident(i) => out.push(
-                bindings
-                    .get(&i.to_string())
-                    .cloned()
-                    .unwrap_or_else(|| i.to_string()),
-            ),
-            TokenTree::Group(g) => {
-                out.push(format!("open{:?}", g.delimiter()));
-                token_sequence(g.stream(), bindings, out);
-                out.push("close".into());
-            }
-            _ => out.push(token.to_string()),
-        }
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::model::{
-    AllowAttrFact, AmbientStaticFact, Diagnostic, ExclusiveFeatureGuard, FeatureCfgFact, Function,
-    Import, Module, PublicItemFact, Site, StructFact, TestHazardFact, TraitFact, UnsafeFact,
-    ValidatorFact,
+    AllowAttrFact, AmbientStaticFact, Diagnostic, EnumFact, ExclusiveFeatureGuard, FeatureCfgFact,
+    Function, Import, Module, PublicItemFact, Site, StructFact, TestHazardFact, TraitFact,
+    UnsafeFact, ValidatorFact, WeakTestFact,
 };
 use crate::source_facts as facts;
 use proc_macro2::Span;
@@ -21,6 +21,7 @@ pub struct Inventory {
     pub imports: Vec<Import>,
     pub functions: Vec<Function>,
     pub structs: Vec<StructFact>,
+    pub enums: Vec<EnumFact>,
     pub validators: Vec<ValidatorFact>,
     pub public_items: Vec<PublicItemFact>,
     pub traits: Vec<TraitFact>,
@@ -30,6 +31,7 @@ pub struct Inventory {
     pub exclusive_feature_guards: Vec<ExclusiveFeatureGuard>,
     pub ambient_statics: Vec<AmbientStaticFact>,
     pub test_hazards: Vec<TestHazardFact>,
+    pub weak_tests: Vec<WeakTestFact>,
     pub diagnostics: Vec<Diagnostic>,
     pub macro_gaps: BTreeMap<(String, String), (Site, usize)>,
     pub cfg_wrapper_macros: BTreeMap<String, Vec<syn::Attribute>>,
@@ -490,27 +492,33 @@ fn collect_target(
         &mut local,
         &mut BTreeSet::new(),
     );
-    inventory.modules.append(&mut local.modules);
-    inventory
-        .inactive_module_paths
-        .append(&mut local.inactive_module_paths);
-    inventory.symbols.append(&mut local.symbols);
-    inventory.imports.append(&mut local.imports);
-    inventory.functions.append(&mut local.functions);
-    inventory.structs.append(&mut local.structs);
-    inventory.validators.append(&mut local.validators);
-    inventory.public_items.append(&mut local.public_items);
-    inventory.traits.append(&mut local.traits);
-    inventory.unsafe_sites.append(&mut local.unsafe_sites);
-    inventory.allow_attrs.append(&mut local.allow_attrs);
-    inventory.feature_cfgs.append(&mut local.feature_cfgs);
-    inventory
-        .exclusive_feature_guards
-        .append(&mut local.exclusive_feature_guards);
-    inventory.ambient_statics.append(&mut local.ambient_statics);
-    inventory.test_hazards.append(&mut local.test_hazards);
-    inventory.diagnostics.append(&mut local.diagnostics);
-    merge_macro_gaps(&mut inventory.macro_gaps, local.macro_gaps);
+    inventory.append_local(local);
+}
+
+impl Inventory {
+    fn append_local(&mut self, mut local: Self) {
+        self.modules.append(&mut local.modules);
+        self.inactive_module_paths
+            .append(&mut local.inactive_module_paths);
+        self.symbols.append(&mut local.symbols);
+        self.imports.append(&mut local.imports);
+        self.functions.append(&mut local.functions);
+        self.structs.append(&mut local.structs);
+        self.enums.append(&mut local.enums);
+        self.validators.append(&mut local.validators);
+        self.public_items.append(&mut local.public_items);
+        self.traits.append(&mut local.traits);
+        self.unsafe_sites.append(&mut local.unsafe_sites);
+        self.allow_attrs.append(&mut local.allow_attrs);
+        self.feature_cfgs.append(&mut local.feature_cfgs);
+        self.exclusive_feature_guards
+            .append(&mut local.exclusive_feature_guards);
+        self.ambient_statics.append(&mut local.ambient_statics);
+        self.test_hazards.append(&mut local.test_hazards);
+        self.weak_tests.append(&mut local.weak_tests);
+        self.diagnostics.append(&mut local.diagnostics);
+        merge_macro_gaps(&mut self.macro_gaps, local.macro_gaps);
+    }
 }
 
 fn merge_macro_gaps(
@@ -813,6 +821,11 @@ fn scan_items_scoped(
     inv: &mut Inventory,
     stack: &mut BTreeSet<PathBuf>,
 ) {
+    crate::source_test_facts::collect_weak_tests_in_module(
+        &scope.fact_ctx(),
+        items,
+        &mut inv.weak_tests,
+    );
     for (idx, item) in items.iter().enumerate() {
         let attrs = item_attrs(item);
         collect_item_cfg_facts(scope, item, attrs, inv);
@@ -827,6 +840,14 @@ fn scan_items_scoped(
                 scope.selected,
                 &mut inv.test_hazards,
             );
+            if let syn::Item::Mod(m) = item {
+                crate::source_test_facts::collect_weak_tests_cfg_mod(
+                    &scope.fact_ctx(),
+                    scope.module_dir,
+                    m,
+                    &mut inv.weak_tests,
+                );
+            }
             continue;
         }
         if !active_source(scope, attrs, item.span(), "item", inv) {
@@ -853,7 +874,7 @@ fn record_inactive_mod_file(scope: &ScanScope<'_>, item: &syn::Item, inv: &mut I
     if let syn::Item::Mod(m) = item
         && m.content.is_none()
     {
-        let file = module_file(scope.path, scope.module_dir, m);
+        let file = facts::out_of_line_mod_file(scope.path, scope.module_dir, m);
         inv.inactive_module_paths.insert(file);
     }
 }
@@ -889,16 +910,7 @@ fn scan_active_item(
         syn::Item::Impl(implementation) => scan_impl(scope, implementation, inv),
         syn::Item::Trait(trait_item) => scan_trait(scope, trait_item, inv),
         syn::Item::Struct(struct_item) => scan_struct(scope, struct_item, inv),
-        syn::Item::Enum(item) => {
-            register_named_item(
-                scope,
-                &item.vis,
-                &item.ident.to_string(),
-                "enum",
-                item.span(),
-                inv,
-            );
-        }
+        syn::Item::Enum(item) => scan_enum(scope, item, inv),
         syn::Item::Const(item) => {
             register_named_item(
                 scope,
@@ -1044,7 +1056,7 @@ fn scan_module(
         };
         scan_items_scoped(&child_scope, contents, inv, stack);
     } else {
-        let file = module_file(scope.path, scope.module_dir, item);
+        let file = facts::out_of_line_mod_file(scope.path, scope.module_dir, item);
         let cfg = FileScanConfig {
             root: scope.root,
             package: scope.package,
@@ -1217,10 +1229,9 @@ fn scan_impl_method(
         mctx.impl_hidden || facts::is_doc_hidden(&method.attrs),
         inv,
     );
-    if mctx.is_index_impl
-        && let Some(pushed) = inv.functions.get_mut(idx)
-    {
-        pushed.is_index_impl = true;
+    if let Some(pushed) = inv.functions.get_mut(idx) {
+        pushed.is_index_impl = mctx.is_index_impl;
+        pushed.is_trait_impl = !mctx.is_inherent;
     }
 }
 
@@ -1313,21 +1324,7 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
         false,
         inv,
     );
-    let mut status_field = None;
-    let mut option_fields = Vec::new();
-    if let syn::Fields::Named(fields) = &item.fields {
-        for field in &fields.named {
-            let Some(ident) = &field.ident else { continue };
-            let name = ident.to_string();
-            let ty = field.ty.to_token_stream().to_string();
-            if matches!(name.as_str(), "status" | "state" | "phase") && ty == "String" {
-                status_field = Some(name.clone());
-            }
-            if ty.starts_with("Option <") {
-                option_fields.push(name);
-            }
-        }
-    }
+    let (status_field, bool_fields, option_fields) = collect_named_struct_fields(&item.fields);
     let pub_fields = facts::collect_pub_fields(scope.root, scope.path, &item.fields);
     inv.structs.push(StructFact {
         name,
@@ -1335,11 +1332,70 @@ fn scan_struct(scope: &ScanScope<'_>, item: &syn::ItemStruct, inv: &mut Inventor
         site: site(scope.root, scope.path, item.span()),
         is_public,
         is_externally_visible: is_public && scope.module_is_public,
+        is_config_or_cli_dto: facts::is_config_or_builder_struct(&item.ident, &item.attrs),
         is_test: scope.is_non_prod,
         status_field,
+        bool_fields,
         option_fields,
         pub_fields,
         module: scope.module.to_string(),
+        selected: scope.selected,
+    });
+}
+
+fn collect_named_struct_fields(fields: &syn::Fields) -> (Option<String>, Vec<String>, Vec<String>) {
+    let mut status_field = None;
+    let mut bool_fields = Vec::new();
+    let mut option_fields = Vec::new();
+    let syn::Fields::Named(named) = fields else {
+        return (status_field, bool_fields, option_fields);
+    };
+    for field in &named.named {
+        let Some(ident) = &field.ident else { continue };
+        let name = ident.to_string();
+        let ty = field.ty.to_token_stream().to_string();
+        if matches!(name.as_str(), "status" | "state" | "phase") && ty == "String" {
+            status_field = Some(name.clone());
+        }
+        if facts::is_bool_state_field_type(&field.ty) {
+            bool_fields.push(name.clone());
+        }
+        if ty.starts_with("Option <") {
+            option_fields.push(name);
+        }
+    }
+    (status_field, bool_fields, option_fields)
+}
+
+fn scan_enum(scope: &ScanScope<'_>, item: &syn::ItemEnum, inv: &mut Inventory) {
+    let ident = item.ident.to_string();
+    register_named_item(scope, &item.vis, &ident, "enum", item.span(), inv);
+    let mut variants = Vec::new();
+    for variant in &item.variants {
+        if active_source(scope, &variant.attrs, variant.span(), "enum variant", inv) {
+            variants.push(variant.ident.to_string());
+        } else if facts::cfg_active(
+            &variant.attrs,
+            scope.features,
+            scope.target_triple,
+            scope.is_test,
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+    inv.enums.push(EnumFact {
+        name: format!("{}::{ident}", scope.module),
+        ident,
+        module: scope.module.to_string(),
+        target: scope.target.to_string(),
+        package: scope.package.to_string(),
+        site: site(scope.root, scope.path, item.span()),
+        variants,
+        is_public: matches!(item.vis, syn::Visibility::Public(_)),
+        is_non_exhaustive: facts::has_non_exhaustive(&item.attrs),
+        is_test: scope.is_non_prod,
         selected: scope.selected,
     });
 }
@@ -1483,25 +1539,6 @@ fn module_directory(path: &Path, is_root: bool) -> PathBuf {
         Some("lib" | "main" | "mod") => parent.to_path_buf(),
         Some(stem) => parent.join(stem),
         None => parent.to_path_buf(),
-    }
-}
-
-fn module_file(path: &Path, base: &Path, item: &syn::ItemMod) -> PathBuf {
-    for attr in &item.attrs {
-        if attr.path().is_ident("path")
-            && let syn::Meta::NameValue(nv) = &attr.meta
-            && let syn::Expr::Lit(lit) = &nv.value
-            && let syn::Lit::Str(s) = &lit.lit
-        {
-            return path.parent().unwrap_or(base).join(s.value());
-        }
-    }
-    let name = item.ident.to_string();
-    let direct = base.join(format!("{name}.rs"));
-    if direct.exists() {
-        direct
-    } else {
-        base.join(name).join("mod.rs")
     }
 }
 
@@ -1694,6 +1731,7 @@ fn function(
         is_public,
         is_doc_hidden,
         is_index_impl: false,
+        is_trait_impl: false,
         is_library: ctx.is_library,
         is_test: ctx.is_test,
         is_async: sig.asyncness.is_some(),
