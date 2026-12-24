@@ -23,6 +23,7 @@ Where to start:
   1. deeplint-rs check                     scan the workspace in this folder
   2. deeplint-rs skills triage-findings    decide which findings are worth fixing
   3. deeplint-rs skills configure-rules    make the project's own design rules part of the check
+  4. deeplint-rs skills write-report       write a detailed report, only if the user wants one
 
 Findings are questions, not orders. The guides are built in and work offline.
 Exit status: 0 no errors, 1 a rule set to error was broken, 2 the scan was incomplete or the command failed.";

@@ -1,0 +1,4 @@
+[[sans_io_policies]]
+name = "protocol"
+modules = ["radicle_protocol"]
+forbidden = ["sqlite", "git2", "crossbeam_channel"]

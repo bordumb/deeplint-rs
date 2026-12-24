@@ -25,6 +25,8 @@ features = ["full"]
 default_features = true
 ```
 
+  Some conditions have no setting: those set by a `build.rs`, and names such as `miri`, `panic` or `target_has_atomic`. A `cfg_attr` that adds a derive can also stay open. The scan then stays `partial`. That is a limit of the tool, not of your settings: list the affected files as not analyzed and go on.
+
 ## Severity and ignored files
 
 Use `error`, `advisory` or `off` per rule. Prefer ignoring one rule for some files to turning it off everywhere. A pattern may contain one `*`:

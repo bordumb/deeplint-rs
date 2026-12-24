@@ -18,6 +18,7 @@ Use deeplint-rs to review this Rust project.
 3. Run `deeplint-rs check`, and `deeplint-rs explain RULE` for any rule you don't know.
 4. Tell me what is worth fixing and why, and what you would leave alone.
    Don't change any code yet.
+5. Then ask me whether I want a detailed written report. Don't write one unless I say yes.
 ```
 
 To have your agent check its own work, add this to your `AGENTS.md` or `CLAUDE.md`:
@@ -28,6 +29,10 @@ Before finishing a Rust change:
 - Run `deeplint-rs check` and look at the findings in the code you changed.
 Findings are questions, not orders. If the code is right as it is, say why and leave it.
 ```
+
+### Get a written report
+
+Your agent asks at the end of a review whether you want one. If you say yes, it writes a report with the main problems in plain English, diagrams where they help, and what to fix first. [See an example](examples/ripgrep.md) about ripgrep, or browse [reports on 12 other projects](examples/).
 
 ## How it helps
 

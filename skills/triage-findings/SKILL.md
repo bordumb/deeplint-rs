@@ -27,10 +27,10 @@ For duplicated code, name the shared rule that would force the copies to change 
 ## Steps
 
 1. Confirm which rules or paths are in scope; the default is every finding. From the Cargo workspace root, save `deeplint-rs check --format ndjson` outside the repository. A finding's ID is its line number in that file.
-2. Read the summary and diagnostics. Exit 2 or `status: partial` means some code was not analyzed: findings remain valid, but absence proves nothing.
+2. Read the summary and diagnostics. Exit 2 or `status: partial` means some code was not analyzed: findings remain valid, but absence proves nothing. Code behind optional features is not scanned by default: if the project has important ones, scan again with `--feature NAME` and say which features each count covers.
 3. Read the target's contributor and AI-use policies. Report any limit on acting on the results.
 4. Group findings by rule and shared cause. Run `deeplint-rs explain RULE` for each rule present.
-5. Open each site, plus the callers, helpers or tests its question depends on. One reason may cover a group only if you checked that it holds for every member.
+5. Open each site, plus the callers, helpers or tests its question depends on. One reason may cover a group only if you checked that it holds for every member. If one rule has too many findings to open, read the ones in the most used code first, mark the rest `unsure` with `not read`, and give both counts.
 6. Write a ledger beside the report, one line per verdict and reason: `{"ids":[12,15],"verdict":"keep","reason":"..."}`.
 7. For every `fix`, write the strongest case for leaving the code alone. If it shows there is no cost, change the verdict.
 8. Check that the ledger covers every finding in scope exactly once. This must print nothing (narrow the `select` to match a smaller scope):
@@ -48,6 +48,10 @@ For duplicated code, name the shared rule that would force the copies to change 
 5. Keeps, summarized by shared reason.
 6. Limits: diagnostics, unanalyzed targets or features, and contribution policy.
 7. Beyond the findings: problems you noticed while reading that no finding claims. If a flagged line is sound but sits in faulty code, `keep` the finding and describe the fault here. Do not count these as `fix`.
+
+## Offer a written report
+
+Give the results above in your answer. Then ask the user whether they also want a detailed written report. Only if they say yes, follow `deeplint-rs skills write-report`. Never write one unasked.
 
 ## Example
 

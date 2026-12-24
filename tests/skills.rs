@@ -34,7 +34,11 @@ fn run(dir: &Path, args: &[&str]) -> (i32, String, String) {
 
 /// Every file under `skills/`, with its path from there.
 fn skill_files() -> Vec<(String, String)> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills");
+    markdown_files("skills")
+}
+
+fn markdown_files(folder: &str) -> Vec<(String, String)> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(folder);
     let mut files = Vec::new();
     let mut pending = vec![root.clone()];
     while let Some(directory) = pending.pop() {
@@ -43,7 +47,7 @@ fn skill_files() -> Vec<(String, String)> {
             if path.is_dir() {
                 pending.push(path);
             } else if path.extension().is_some_and(|extension| extension == "md") {
-                let name = path.strip_prefix(&root).expect("inside skills");
+                let name = path.strip_prefix(&root).expect("inside the folder");
                 let name = name.to_str().expect("utf8").replace('\\', "/");
                 files.push((name, fs::read_to_string(&path).expect("file")));
             }
@@ -162,6 +166,83 @@ fn every_settings_example_loads_and_every_setting_has_an_example() {
         assert!(examples.iter().any(is_shown), "no example sets {table}");
     }
     assert!(output.contains("deeplint-rs skills configure-rules"));
+}
+
+#[test]
+fn the_report_template_has_one_theme_for_every_rule() {
+    let dir = TempDir::new().expect("empty directory");
+    let (_, list, _) = run(dir.path(), &["explain"]);
+    let (_, template, _) = run(dir.path(), &["skills", "write-report/template"]);
+    let rules = list.lines().filter(|line| !line.starts_with(' '));
+    let rules = rules.filter_map(|line| line.split_once(" (").map(|(rule, _)| rule));
+    let mut count = 0;
+    for rule in rules {
+        let named = template.matches(&format!("`{rule}`")).count();
+        assert_eq!(named, 1, "{rule} needs one theme in write-report/template");
+        count += 1;
+    }
+    assert!(count > 30);
+}
+
+#[test]
+fn every_diagram_shows_current_above_suggested() {
+    let shown = markdown_files("examples");
+    assert!(!shown.is_empty());
+    let mut in_template = 0;
+    for (file, content) in skill_files().into_iter().chain(shown) {
+        for diagram in content.split("```mermaid\n").skip(1) {
+            let diagram = diagram.split("```").next().expect("closed block");
+            let lines: Vec<&str> = diagram.lines().map(str::trim).collect();
+            let line = |wanted: &str| lines.iter().position(|line| *line == wanted);
+            let current = line("subgraph current [\"Current\"]");
+            let suggested = line("subgraph suggested [\"Suggested\"]");
+            assert!(
+                current.is_some() && current < suggested,
+                "{file}:\n{diagram}"
+            );
+            assert_eq!(lines.first(), Some(&"flowchart TB"), "{file}");
+            assert_eq!(lines.last(), Some(&"current ~~~ suggested"), "{file}");
+            in_template += usize::from(file == "write-report/template.md");
+        }
+    }
+    assert!(in_template > 0, "the template shows the shape to copy");
+}
+
+#[test]
+fn example_reports_number_their_problems_from_top_to_bottom() {
+    for (file, report) in markdown_files("examples") {
+        let headings = report.lines().filter_map(|line| line.strip_prefix("### "));
+        let numbers: Vec<usize> = headings
+            .filter_map(|title| title.split_once(". ")?.0.parse().ok())
+            .collect();
+        assert!(!numbers.is_empty(), "{file} has no numbered problem");
+        let expected: Vec<usize> = (1..=numbers.len()).collect();
+        assert_eq!(numbers, expected, "{file}");
+
+        let table = report.split("| Fix first |").nth(1).expect("a first table");
+        let rows = table
+            .lines()
+            .skip(2)
+            .take_while(|line| line.starts_with('|'));
+        for row in rows {
+            let number = row.split('|').nth(1).expect("a number").trim();
+            // The number may link to its problem: [7](#7-...).
+            let number = number.trim_start_matches('[').split(']').next();
+            let number: usize = number.and_then(|n| n.parse().ok()).expect("a number");
+            assert!(numbers.contains(&number), "{file}: {row}");
+        }
+    }
+}
+
+#[test]
+fn a_report_is_offered_and_never_written_unasked() {
+    let dir = TempDir::new().expect("empty directory");
+    let (_, triage, _) = run(dir.path(), &["skills", "triage-findings"]);
+    assert!(triage.contains("ask the user") && triage.contains("deeplint-rs skills write-report"));
+    let (_, help, _) = run(dir.path(), &["--help"]);
+    assert!(help.contains("deeplint-rs skills write-report"));
+    let (_, list, _) = run(dir.path(), &["skills"]);
+    assert!(list.contains("Never start it unasked"));
 }
 
 #[test]
