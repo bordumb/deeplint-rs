@@ -27,6 +27,18 @@ default_features = true
 
   Some conditions have no setting: those set by a `build.rs`, and names such as `miri`, `panic` or `target_has_atomic`. A `cfg_attr` that adds a derive can also stay open. The scan then stays `partial`. That is a limit of the tool, not of your settings: list the affected files as not analyzed and go on.
 
+## A CI check for a scan that stays `partial`
+
+A partial scan always exits 2, so the exit status cannot tell a broken rule from code the scan could not read. Check the report instead, with `jq`:
+
+```sh
+deeplint-rs check --format ndjson > report.ndjson || true
+jq -se 'any(.[]; .type == "summary") and all(.[]; .severity != "error"
+  and (.type != "diagnostic" or (.code | endswith("-unavailable"))))' report.ndjson
+```
+
+It fails when a rule set to `error` is broken, when the scan did not finish, and when a setting names a module or function that is gone. Do not search for `"severity":"error"` alone: a renamed module would then switch its rule off unnoticed. It does not notice a package, external crate or `std` name that is wrong; test those by breaking the rule once.
+
 ## Severity and ignored files
 
 Use `error`, `advisory` or `off` per rule. Optional rules are off: their findings rarely need a fix, so `check` only counts them. See them once with `deeplint-rs check --all`, or keep one on by setting it here. `deeplint-rs explain` shows which rules are optional.

@@ -61,7 +61,7 @@ If the text is damaged, the price becomes zero, and nothing later can tell that 
 ### Good to know
 
 - **The best findings come first.** Read from the top, and stop when they no longer help.
-- **Findings are advice by default.** Only boundaries you define yourself count as errors and fail the check. Ask your agent to run `deeplint-rs skills configure-rules` and set them up with you, or [read the guide yourself](skills/configure-rules/SKILL.md).
+- **Findings are advice by default.** Only boundaries you define yourself count as errors and fail the check. To find rules worth having, tell your agent: "Run `deeplint-rs skills suggest-design-rules` and follow it." It suggests a few, tests them, and turns on only the ones you approve. If you already know your rules, [set them up yourself](skills/configure-rules/SKILL.md).
 - **It can be wrong.** It reads code without running it, so some findings will not apply and some problems will be missed.
 - **It does not change your code.** Your agent proposes, and you decide.
 

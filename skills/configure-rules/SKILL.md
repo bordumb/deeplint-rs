@@ -12,7 +12,7 @@ Settings live in one optional file, `deeplint.toml`, next to the workspace's roo
 ## Steps
 
 1. Run `deeplint-rs check` without settings. If the last line says `partial`, read [review-settings](review-settings.md) first.
-2. Find the design decisions the project already made: `AGENTS.md`, `ARCHITECTURE.md`, CI scripts that search the source, `clippy.toml`, `deny.toml`, and the crate layout. Ask the owner before you invent a rule.
+2. Find the design decisions the project already made: `AGENTS.md`, `ARCHITECTURE.md`, CI scripts that search the source, `clippy.toml`, `deny.toml`, and the crate layout. Ask the owner before you invent a rule. If nobody has said which rules they want, use `deeplint-rs skills suggest-design-rules` first.
 3. Pick the matching setting from the table and copy its example.
 4. Run `deeplint-rs check` again. Exit 2 with a message about the settings means a name or key is wrong.
 5. Prove that each new rule works: add a violation in a scratch copy and check that it is reported. A rule that finds nothing may be watching the wrong name.

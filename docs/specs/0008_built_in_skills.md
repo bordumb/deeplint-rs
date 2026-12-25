@@ -18,6 +18,8 @@ Exercise the installed binary in an empty directory.
 
 The test suite also fails when a page has no description, a link between pages is broken, an example in a page does not load, or a table that `deeplint.toml` accepts has no example.
 
-The report template gives every rule exactly one theme, so a new rule fails the tests until it has one. `triage-findings` tells the agent to offer a written report and to write it only after the user agrees. Every Mermaid diagram in the skills and in `examples/` shows "Current" above "Suggested"; the tests check this.
+The report template gives every rule exactly one theme, so a new rule fails the tests until it has one. `suggest-design-rules` tells the agent to test each rule, show the user what it prevents and misses, and write settings only for the rules the user approves.
+
+`triage-findings` tells the agent to offer a written report and to write it only after the user agrees. Every Mermaid diagram in the skills and in `examples/` shows "Current" above "Suggested"; the tests check this.
 
 Hidden files are left out. Included files must be UTF-8 text.
