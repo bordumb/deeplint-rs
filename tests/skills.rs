@@ -246,6 +246,18 @@ fn a_report_is_offered_and_never_written_unasked() {
 }
 
 #[test]
+fn design_rules_are_suggested_before_they_are_written() {
+    let dir = TempDir::new().expect("empty directory");
+    let (code, guide, _) = run(dir.path(), &["skills", "suggest-design-rules"]);
+    assert_eq!(code, 0);
+    assert!(guide.contains("Do not add `deeplint.toml` to the project before they answer"));
+    let (_, configure, _) = run(dir.path(), &["skills", "configure-rules"]);
+    assert!(configure.contains("deeplint-rs skills suggest-design-rules"));
+    let (_, help, _) = run(dir.path(), &["--help"]);
+    assert!(help.contains("deeplint-rs skills suggest-design-rules"));
+}
+
+#[test]
 fn explain_lists_rules_and_points_to_their_setup() {
     let dir = TempDir::new().expect("empty directory");
     let (code, list, _) = run(dir.path(), &["explain"]);
